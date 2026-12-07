@@ -1,0 +1,31 @@
+{
+  "name": "miserviciospublicos",
+  "version": "2.0.0",
+  "description": "Plataforma SaaS Multitenant para Gestión de Acueductos Rurales y Urbanos en Colombia",
+  "main": "server/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "db:migrate": "node server/db/migrate.js",
+    "db:seed": "node server/db/seed.js",
+    "db:setup": "node server/db/migrate.js && node server/db/seed.js",
+    "build": "npm --prefix client run build",
+    "install:all": "npm install && npm --prefix client install"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "bwip-js": "^4.5.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.1",
+    "node-cron": "^3.0.3",
+    "nodemailer": "^6.9.16",
+    "pdfkit": "^0.15.1",
+    "pg": "^8.13.1",
+    "xlsx": "^0.18.5"
+  }
+}

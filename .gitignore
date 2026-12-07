@@ -1,0 +1,12 @@
+node_modules/
+client/node_modules/
+client/dist/
+.env
+*.log
+uploads/
+backups/
+deploy-cpanel/
+*.zip
+*.docx
+~$*
+.DS_Store
