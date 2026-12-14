@@ -1,11 +1,27 @@
 import { withSuperAdmin } from '../db/pool.js';
 
+let multasColsEnsured = false;
+
+/**
+ * Asegura de forma idempotente las columnas opcionales de vigencia en reglas_multas
+ * (permite actualizar cPanel sin migraciones manuales).
+ */
+export async function ensureMultasSchema(client) {
+  if (multasColsEnsured) return;
+  await client.query(`
+    ALTER TABLE reglas_multas ADD COLUMN IF NOT EXISTS fecha_inicio DATE;
+    ALTER TABLE reglas_multas ADD COLUMN IF NOT EXISTS fecha_fin DATE;
+  `);
+  multasColsEnsured = true;
+}
+
 /**
  * Ejecuta las reglas de multas programadas para un tenant (o para todos los tenants activos si tenantId es null).
  * Soporta reemplazo de multa nivel 1 por multa nivel 2 cuando transcurren más días.
  */
-export async function ejecutarMultasProgramadas(tenantId = null, usuarioId = null) {
+export async function ejecutarMultasProgramadas(tenantId = null, usuarioId = null, soloAutomaticas = false) {
   return withSuperAdmin(async (client) => {
+    await ensureMultasSchema(client);
     const tenantsRes = tenantId
       ? await client.query(`SELECT id, nombre FROM tenants WHERE id = $1 AND estado = 'ACTIVO'`, [tenantId])
       : await client.query(`SELECT id, nombre FROM tenants WHERE estado = 'ACTIVO'`);
@@ -15,9 +31,13 @@ export async function ejecutarMultasProgramadas(tenantId = null, usuarioId = nul
     for (const tenant of tenantsRes.rows) {
       const reglasRes = await client.query(
         `SELECT * FROM reglas_multas
-         WHERE tenant_id = $1 AND activa = TRUE
+         WHERE tenant_id = $1
+           AND activa = TRUE
+           AND ($2::boolean = FALSE OR ejecucion_automatica = TRUE)
+           AND (fecha_inicio IS NULL OR CURRENT_DATE >= fecha_inicio)
+           AND (fecha_fin IS NULL OR CURRENT_DATE <= fecha_fin)
          ORDER BY dias_despues_vencimiento ASC`,
-        [tenant.id]
+        [tenant.id, Boolean(soloAutomaticas)]
       );
 
       let aplicadas = 0;

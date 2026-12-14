@@ -7,7 +7,7 @@ import { useAuth } from '../../context/AuthContext';
 
 export default function SuperAdminDashboard() {
   const [data, setData] = useState(null);
-  const { enterTenantAsSuperAdmin } = useAuth();
+  const { enterTenantAsSuperAdmin, isFullSuperAdmin } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -92,7 +92,7 @@ export default function SuperAdminDashboard() {
                 <th className="py-2">Plan</th>
                 <th className="py-2">Suscr.</th>
                 <th className="py-2">Estado</th>
-                <th className="py-2 text-right">Entrar</th>
+                {isFullSuperAdmin && <th className="py-2 text-right">Entrar</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -112,17 +112,19 @@ export default function SuperAdminDashboard() {
                       {c.estado}
                     </span>
                   </td>
-                  <td className="py-3 text-right">
-                    <button
-                      onClick={() => {
-                        enterTenantAsSuperAdmin(c);
-                        navigate('/');
-                      }}
-                      className="btn-secondary text-xs py-1 px-2.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" /> Administrar
-                    </button>
-                  </td>
+                  {isFullSuperAdmin && (
+                    <td className="py-3 text-right">
+                      <button
+                        onClick={() => {
+                          enterTenantAsSuperAdmin(c);
+                          navigate('/');
+                        }}
+                        className="btn-secondary text-xs py-1 px-2.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> Administrar
+                      </button>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

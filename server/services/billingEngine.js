@@ -7,9 +7,26 @@
  * - Generación de código de barras Local o Bancario GS1-128
  */
 
+function formatFechaBarras(fechaVencimiento) {
+  if (!fechaVencimiento) return new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  if (fechaVencimiento instanceof Date && !Number.isNaN(fechaVencimiento.getTime())) {
+    const y = fechaVencimiento.getUTCFullYear();
+    const m = String(fechaVencimiento.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(fechaVencimiento.getUTCDate()).padStart(2, '0');
+    return `${y}${m}${d}`;
+  }
+  const isoMatch = String(fechaVencimiento).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}${isoMatch[2]}${isoMatch[3]}`;
+  const parsed = new Date(fechaVencimiento);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10).replace(/-/g, '');
+  }
+  return String(fechaVencimiento).replace(/-/g, '').slice(0, 8);
+}
+
 export function generarCodigoBarras(tenant, suscripcionCodigo, numeroFactura, valorTotal, fechaVencimiento) {
   const cfg = tenant.configuracion || {};
-  const fechaStr = String(fechaVencimiento).replace(/-/g, '').slice(0, 8);
+  const fechaStr = formatFechaBarras(fechaVencimiento);
   const susStr = String(suscripcionCodigo).padStart(5, '0');
 
   if (cfg.tipo_codigo_barras === 'BANCO_GS1_128' && cfg.convenio_banco) {
@@ -19,6 +36,36 @@ export function generarCodigoBarras(tenant, suscripcionCodigo, numeroFactura, va
   }
   // Código local compacto (como San Jorge: YYYYMMDD + suscripcion)
   return `${fechaStr}${susStr}`;
+}
+
+/**
+ * Determina si el acueducto tiene habilitado el concepto de Limpieza de Medidor
+ * (por concepto LIMPIEZA_MEDIDOR activo en tabla conceptos o por configuración del tenant).
+ */
+export async function tieneConceptoLimpiezaMedidor(client, tenant) {
+  const cfg = tenant.configuracion || {};
+  const conRes = await client.query(
+    `SELECT id, nombre, valor_fijo FROM conceptos
+     WHERE tenant_id = $1 AND codigo = 'LIMPIEZA_MEDIDOR' AND activo = TRUE
+     LIMIT 1`,
+    [tenant.id]
+  );
+  if (conRes.rows.length > 0) {
+    const val = Number(conRes.rows[0].valor_fijo || cfg.valor_limpieza_medidor || 0);
+    return {
+      habilitado: val > 0 || Boolean(cfg.cobra_limpieza_medidor),
+      valor: val,
+      concepto_id: conRes.rows[0].id,
+      nombre: conRes.rows[0].nombre,
+    };
+  }
+  const valCfg = Number(cfg.valor_limpieza_medidor || 0);
+  return {
+    habilitado: Boolean(cfg.cobra_limpieza_medidor) && valCfg > 0,
+    valor: valCfg,
+    concepto_id: null,
+    nombre: 'Limpieza de medidor en campo',
+  };
 }
 
 /**
@@ -80,8 +127,8 @@ export async function liquidarSuscripcion(client, { tenant, suscripcionId, perio
   );
   const saldoAnterior = Number(saldoAntRes.rows[0].saldo_anterior || 0);
 
-  // 4. Obtener conceptos asociados a la liquidación
-  const conRes = await client.query(
+  // 4. Obtener conceptos asociados a la liquidación (con respaldo automático a conceptos activos si la liquidación no tiene filas)
+  let conRes = await client.query(
     `SELECT c.*, lc.orden
      FROM liquidacion_conceptos lc
      INNER JOIN conceptos c ON c.id = lc.concepto_id
@@ -89,23 +136,41 @@ export async function liquidarSuscripcion(client, { tenant, suscripcionId, perio
      ORDER BY lc.orden ASC, c.orden_impresion ASC`,
     [sus.liquidacion_id, tenant.id]
   );
+  if (conRes.rows.length === 0) {
+    conRes = await client.query(
+      `SELECT c.*, c.orden_impresion AS orden
+       FROM conceptos c
+       WHERE c.tenant_id = $1 AND c.activo = TRUE AND c.tipo_calculo <> 'MANUAL'
+       ORDER BY c.orden_impresion ASC, c.id ASC`,
+      [tenant.id]
+    );
+  }
 
   const detalles = [];
   let totalAcueducto = 0;
   let totalPeriodo = 0;
 
-  const estrato = cfg.usa_estratos ? (sus.estrato || 1) : null;
+  const estratoBase = sus.estrato ? Number(sus.estrato) : 1;
 
   for (const con of conRes.rows) {
+    const estratoCon = (cfg.usa_estratos || con.usa_estrato) ? estratoBase : null;
     if (con.tipo_calculo === 'FIJO') {
       let valor = Number(con.valor_fijo || 0);
-      if (con.usa_estrato && estrato !== null) {
-        const rRes = await client.query(
+      if (con.usa_estrato && estratoCon !== null) {
+        let rRes = await client.query(
           `SELECT valor_fijo, valor_unitario FROM concepto_rangos
            WHERE concepto_id = $1 AND (estrato = $2 OR estrato IS NULL)
            ORDER BY estrato NULLS LAST LIMIT 1`,
-          [con.id, estrato]
+          [con.id, estratoCon]
         );
+        if (rRes.rows.length === 0) {
+          rRes = await client.query(
+            `SELECT valor_fijo, valor_unitario FROM concepto_rangos
+             WHERE concepto_id = $1
+             ORDER BY ABS(COALESCE(estrato, 1) - $2) ASC, id ASC LIMIT 1`,
+            [con.id, estratoCon]
+          );
+        }
         if (rRes.rows.length > 0) {
           valor = Number(rRes.rows[0].valor_fijo || rRes.rows[0].valor_unitario || 0);
         }
@@ -128,12 +193,26 @@ export async function liquidarSuscripcion(client, { tenant, suscripcionId, perio
         }
       }
     } else if (con.tipo_calculo === 'CONSUMO_TRAMOS') {
-      const rangosRes = await client.query(
+      let rangosRes = await client.query(
         `SELECT * FROM concepto_rangos
          WHERE concepto_id = $1 AND ($2::int IS NULL OR estrato = $2 OR estrato IS NULL)
          ORDER BY rango_desde ASC`,
-        [con.id, con.usa_estrato ? estrato : null]
+        [con.id, con.usa_estrato ? estratoCon : null]
       );
+      if (rangosRes.rows.length === 0 && con.usa_estrato && estratoCon !== null) {
+        rangosRes = await client.query(
+          `SELECT cr.* FROM concepto_rangos cr
+           WHERE cr.concepto_id = $1
+             AND cr.estrato = (
+               SELECT estrato FROM concepto_rangos
+               WHERE concepto_id = $1
+               ORDER BY ABS(COALESCE(estrato, 1) - $2) ASC
+               LIMIT 1
+             )
+           ORDER BY cr.rango_desde ASC`,
+          [con.id, estratoCon]
+        );
+      }
 
       let restante = Math.max(0, consumo);
       let acumuladoAnterior = 0;
@@ -182,19 +261,21 @@ export async function liquidarSuscripcion(client, { tenant, suscripcionId, perio
     }
   }
 
-  // 5. Limpieza de medidor marcada en lectura (si el acueducto lo cobra)
-  if (lectura && lectura.limpieza_medidor && cfg.cobra_limpieza_medidor && Number(cfg.valor_limpieza_medidor) > 0) {
-    const valLimp = Number(cfg.valor_limpieza_medidor);
-    detalles.push({
-      concepto_id: null,
-      descripcion: 'Limpieza de medidor en campo',
-      servicio: 'OTRO',
-      tipo: 'SUMA',
-      cantidad: 1,
-      valor_unitario: valLimp,
-      valor_total: valLimp,
-    });
-    totalPeriodo += valLimp;
+  // 5. Limpieza de medidor marcada en lectura (solo si el acueducto tiene ese concepto habilitado)
+  if (lectura && lectura.limpieza_medidor) {
+    const limpInfo = await tieneConceptoLimpiezaMedidor(client, tenant);
+    if (limpInfo.habilitado && limpInfo.valor > 0) {
+      detalles.push({
+        concepto_id: limpInfo.concepto_id,
+        descripcion: limpInfo.nombre,
+        servicio: 'OTRO',
+        tipo: 'SUMA',
+        cantidad: 1,
+        valor_unitario: limpInfo.valor,
+        valor_total: limpInfo.valor,
+      });
+      totalPeriodo += limpInfo.valor;
+    }
   }
 
   // 6. Cargos pendientes de la suscripción (multas, cuotas de acuerdos, cambio de medidor, saldo a favor)
@@ -221,22 +302,35 @@ export async function liquidarSuscripcion(client, { tenant, suscripcionId, perio
   }
 
   totalPeriodo = Math.max(0, Math.round(totalPeriodo));
+  if (detalles.length === 0) {
+    detalles.push({
+      concepto_id: null,
+      descripcion: `Servicio acueducto período (${consumo} m³)`,
+      servicio: 'ACUEDUCTO',
+      tipo: 'SUMA',
+      cantidad: 1,
+      valor_unitario: totalPeriodo,
+      valor_total: totalPeriodo,
+    });
+  }
   const valorInicial = totalPeriodo; // El saldo anterior se muestra informativo o sumado al total a pagar
 
-  // 7. Obtener notificación aplicable (prioridad: suscripción > sector > todos > default)
+  // 7. Obtener notificación aplicable (prioridad: suscripción > sector > ciclo > todos > mensaje del ciclo > default)
   const notifRes = await client.query(
     `SELECT mensaje FROM factura_notificaciones
      WHERE tenant_id = $1 AND activa = TRUE
        AND (
          (alcance = 'SUSCRIPCION' AND suscripcion_id = $2)
          OR (alcance = 'SECTOR' AND barrio_id = $3)
+         OR (alcance = 'CICLO' AND ciclo_id = $4)
          OR (alcance = 'TODOS')
        )
-     ORDER BY CASE alcance WHEN 'SUSCRIPCION' THEN 1 WHEN 'SECTOR' THEN 2 ELSE 3 END, id DESC
+     ORDER BY CASE alcance WHEN 'SUSCRIPCION' THEN 1 WHEN 'SECTOR' THEN 2 WHEN 'CICLO' THEN 3 ELSE 4 END, id DESC
      LIMIT 1`,
-    [tenant.id, suscripcionId, sus.barrio_id]
+    [tenant.id, suscripcionId, sus.barrio_id, sus.ciclo_id]
   );
-  const mensajeNotif = notifRes.rows[0]?.mensaje || cfg.mensaje_factura_default || '';
+  const cicloRes = await client.query(`SELECT mensaje_factura FROM ciclos WHERE id = $1`, [sus.ciclo_id]);
+  const mensajeNotif = notifRes.rows[0]?.mensaje || cicloRes.rows[0]?.mensaje_factura || cfg.mensaje_factura_default || '';
 
   // 8. Incrementar consecutivo de factura atómicamente en tenants
   const consRes = await client.query(

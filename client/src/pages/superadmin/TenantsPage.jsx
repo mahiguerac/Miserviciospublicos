@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Building2, Edit3, CheckCircle2, XCircle } from 'lucide-react';
 import { apiFetch, fmtMoney } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 
 const emptyForm = {
   codigo: '', nombre: '', nit: '', tipo_entidad: 'ACUEDUCTO_RURAL',
@@ -13,6 +14,8 @@ const emptyForm = {
 };
 
 export default function TenantsPage() {
+  const { user } = useAuth();
+  const canManageTenants = user?.rol === 'SUPERADMIN' || user?.rol === 'SUPERADMIN_GESTOR';
   const [tenants, setTenants] = useState([]);
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -96,9 +99,11 @@ export default function TenantsPage() {
           <h2 className="text-2xl font-bold text-slate-900">Acueductos y Empresas Clientes</h2>
           <p className="text-sm text-slate-500">Crea, configura reglas de negocio y administra el estado de cada acueducto.</p>
         </div>
-        <button onClick={openNew} className="btn-primary">
-          <Plus className="w-4 h-4" /> Nuevo Acueducto
-        </button>
+        {canManageTenants && (
+          <button onClick={openNew} className="btn-primary">
+            <Plus className="w-4 h-4" /> Nuevo Acueducto
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -146,19 +151,21 @@ export default function TenantsPage() {
                 <span className="text-xs text-slate-500">
                   {t.total_suscripciones} suscripciones • {t.total_admins} admins
                 </span>
-                <div className="flex gap-2">
-                  <button onClick={() => openEdit(t)} className="btn-secondary text-xs py-1.5 px-3">
-                    <Edit3 className="w-3.5 h-3.5" /> Editar Reglas
-                  </button>
-                  <button
-                    onClick={() => toggleEstado(t)}
-                    className={`text-xs py-1.5 px-3 rounded-xl font-medium inline-flex items-center gap-1 ${
-                      t.estado === 'ACTIVO' ? 'bg-rose-50 text-rose-700 hover:bg-rose-100' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                    }`}
-                  >
-                    {t.estado === 'ACTIVO' ? <><XCircle className="w-3.5 h-3.5" /> Suspender</> : <><CheckCircle2 className="w-3.5 h-3.5" /> Activar</>}
-                  </button>
-                </div>
+                {canManageTenants && (
+                  <div className="flex gap-2">
+                    <button onClick={() => openEdit(t)} className="btn-secondary text-xs py-1.5 px-3">
+                      <Edit3 className="w-3.5 h-3.5" /> Editar Reglas
+                    </button>
+                    <button
+                      onClick={() => toggleEstado(t)}
+                      className={`text-xs py-1.5 px-3 rounded-xl font-medium inline-flex items-center gap-1 ${
+                        t.estado === 'ACTIVO' ? 'bg-rose-50 text-rose-700 hover:bg-rose-100' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {t.estado === 'ACTIVO' ? <><XCircle className="w-3.5 h-3.5" /> Suspender</> : <><CheckCircle2 className="w-3.5 h-3.5" /> Activar</>}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           );

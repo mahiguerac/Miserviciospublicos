@@ -48,11 +48,13 @@ export default function TenantAdminsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Administradores y Usuarios por Acueducto</h2>
-          <p className="text-sm text-slate-500">Crea administradores, resetea o cambia contraseñas de cualquier acueducto cliente.</p>
+          <h2 className="text-2xl font-bold text-slate-900">Administradores por Acueducto</h2>
+          <p className="text-sm text-slate-500">
+            El Superadministrador gestiona únicamente los administradores de cada acueducto (pueden existir varios por acueducto). Los demás perfiles (Gestor, Recorredor) los administra cada tenant internamente.
+          </p>
         </div>
         <button onClick={() => setShowNew(true)} className="btn-primary">
-          <UserPlus className="w-4 h-4" /> Nuevo Usuario / Admin
+          <UserPlus className="w-4 h-4" /> Nuevo Administrador
         </button>
       </div>
 
@@ -103,7 +105,7 @@ export default function TenantAdminsPage() {
       {showNew && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <form onSubmit={crear} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4">
-            <h3 className="font-bold text-lg">Crear Usuario de Acueducto</h3>
+            <h3 className="font-bold text-lg">Crear Administrador de Acueducto</h3>
             <div>
               <label className="label">Acueducto *</label>
               <select className="input" required value={form.tenant_id} onChange={(e) => setForm({ ...form, tenant_id: e.target.value })}>
@@ -121,14 +123,13 @@ export default function TenantAdminsPage() {
                 <input className="input" required value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
               </div>
               <div>
-                <label className="label">Rol</label>
-                <select className="input" value={form.rol} onChange={(e) => setForm({ ...form, rol: e.target.value })}>
-                  <option value="TENANT_ADMIN">Administrador Global Acueducto</option>
-                  <option value="GESTOR">Gestor (Suscripciones, pagos, tarifas, solicitudes)</option>
-                  <option value="RECORREDOR">Recorredor (App Móvil y campo)</option>
-                </select>
+                <label className="label">Teléfono</label>
+                <input className="input" value={form.telefono} onChange={(e) => setForm({ ...form, telefono: e.target.value })} />
               </div>
             </div>
+            <p className="text-xs bg-sky-50 text-sky-800 px-3 py-2 rounded-xl border border-sky-200">
+              Perfil asignado: <b>TENANT_ADMIN</b> (Administrador del acueducto).
+            </p>
             <div>
               <label className="label">Correo Electrónico *</label>
               <input className="input" type="email" required value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />

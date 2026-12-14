@@ -1,27 +1,42 @@
-import React, { useEffect, useState } from 'react';
-import { Upload, FileSpreadsheet, CheckCircle2, XCircle, Ban, Search } from 'lucide-react';
+import React, { useEffect, useState, useRef } from 'react';
+import { Upload, FileSpreadsheet, CheckCircle2, XCircle, Ban, Search, Download } from 'lucide-react';
 import { apiFetch, apiDownload, fmtMoney, fmtDate } from '../../api/client';
+import { useToast } from '../../context/ToastContext';
 import SearchableSelect from '../../components/SearchableSelect';
+import PaginationBar from '../../components/PaginationBar';
 
 export default function RecaudosPage() {
+  const { notify } = useToast();
   const [tab, setTab] = useState('CAJA');
   const [recaudos, setRecaudos] = useState([]);
+  const [totalRecaudos, setTotalRecaudos] = useState(0);
+  const [pageRecaudos, setPageRecaudos] = useState(1);
+  const [limitRecaudos, setLimitRecaudos] = useState(50);
   const [comprobantes, setComprobantes] = useState([]);
   const [qRecaudos, setQRecaudos] = useState('');
   const [selectedFac, setSelectedFac] = useState(null);
   const [caja, setCaja] = useState({ valor_pagado: '', valor_recibido: '', medio_pago: 'EFECTIVO', referencia_pago: '' });
   const [excelFile, setExcelFile] = useState(null);
   const [excelRes, setExcelRes] = useState(null);
+  const [busyExcel, setBusyExcel] = useState(false);
+  const excelInputRef = useRef(null);
 
-  const load = (q = qRecaudos) => {
-    apiFetch(`/op/recaudos?q=${encodeURIComponent(q)}`).then(setRecaudos);
+  const load = (q = qRecaudos, nextPage = pageRecaudos, nextLimit = limitRecaudos) => {
+    apiFetch(`/op/recaudos?paginated=1&page=${nextPage}&limit=${nextLimit}&q=${encodeURIComponent(q)}`).then((d) => {
+      setRecaudos(d.items || []);
+      setTotalRecaudos(d.total || 0);
+      setPageRecaudos(d.page || nextPage);
+    });
     apiFetch('/op/comprobantes-portal').then(setComprobantes);
   };
-  useEffect(() => { load(''); }, []);
+  useEffect(() => { load('', 1, 50); }, []);
 
   async function registrarPago(e) {
     e.preventDefault();
-    if (!selectedFac) return alert('Seleccione una factura pendiente usando el buscador.');
+    if (!selectedFac) {
+      notify.warning('Falta factura', 'Seleccione una factura pendiente usando el buscador.');
+      return;
+    }
     try {
       const r = await apiFetch('/op/recaudos', {
         method: 'POST',
@@ -32,12 +47,18 @@ export default function RecaudosPage() {
           medio_pago: caja.medio_pago,
           referencia_pago: caja.referencia_pago,
         },
+        silentToast: true,
       });
-      alert(`¡Recaudo #${r.numero_recibo} registrado!\nValor aplicado: ${fmtMoney(r.valor_pagado)}\nCambio: ${fmtMoney(r.valor_cambio)}`);
+      notify.success(
+        `¡Recaudo #${r.numero_recibo} registrado!`,
+        `Valor aplicado: ${fmtMoney(r.valor_pagado)}${Number(r.valor_cambio) > 0 ? ` • Cambio: ${fmtMoney(r.valor_cambio)}` : ''}`
+      );
       setSelectedFac(null);
       setCaja({ valor_pagado: '', valor_recibido: '', medio_pago: 'EFECTIVO', referencia_pago: '' });
       load();
-    } catch (err) { alert(err.message); }
+    } catch (err) {
+      notify.error('No se pudo registrar pago', err.message);
+    }
   }
 
   async function anular(id) {
@@ -49,14 +70,31 @@ export default function RecaudosPage() {
 
   async function subirExcel(e) {
     e.preventDefault();
-    if (!excelFile) return;
+    if (!excelFile || busyExcel) return;
+    setBusyExcel(true);
     const fd = new FormData();
     fd.append('archivo', excelFile);
     try {
-      const r = await apiFetch('/op/recaudos/cargar-excel', { method: 'POST', body: fd });
+      const r = await apiFetch('/op/recaudos/cargar-excel', { method: 'POST', body: fd, silentToast: true, silentErrorToast: true });
       setExcelRes(r);
+      setExcelFile(null);
+      if (excelInputRef.current) excelInputRef.current.value = '';
+      if (r.aplicados > 0) {
+        notify.success(
+          `Carga bancaria completada: ${r.aplicados} pago(s) aplicados`,
+          `Filas leídas: ${r.total_filas}${r.omitidas_sin_valor ? ` • Omitidas sin valor: ${r.omitidas_sin_valor}` : ''}${r.errores?.length ? ` • Errores: ${r.errores.length}` : ''}`
+        );
+      } else if (r.errores?.length > 0) {
+        notify.warning('No se aplicaron pagos', `Se encontraron ${r.errores.length} fila(s) con error o facturas ya pagadas.`);
+      } else {
+        notify.info('Sin pagos por aplicar', 'El archivo no contenía filas con valor mayor a cero.');
+      }
       load();
-    } catch (err) { alert(err.message); }
+    } catch (err) {
+      notify.error('Error procesando archivo Excel', err.message);
+    } finally {
+      setBusyExcel(false);
+    }
   }
 
   async function revisarComprobante(id, accion) {
@@ -108,7 +146,7 @@ export default function RecaudosPage() {
                 <label className="label">Buscar Factura Pendiente (Barras, ID Suscripción, Nombre, Cédula, Medidor) *</label>
                 <SearchableSelect
                   endpoint="/op/recaudos/buscar-pendiente"
-                  placeholder="Escanee barras o escriba ID suscr, nombre, cédula, finca..."
+                  placeholder="Escanee barras o escriba #ID suscr, # factura, nombre, apellido, cédula, medidor o finca..."
                   value={selectedFac?.id || ''}
                   selectedLabel={selectedFac ? `Fac #${selectedFac.numero_factura} • Suscr #${selectedFac.codigo_suscripcion} • ${selectedFac.tercero_nombre} (Saldo ${fmtMoney(selectedFac.saldo)})` : ''}
                   getLabel={(f) => `Fac #${f.numero_factura} • Suscr #${f.codigo_suscripcion} • ${f.tercero_nombre} (Saldo ${fmtMoney(f.saldo)})`}
@@ -172,18 +210,21 @@ export default function RecaudosPage() {
           </form>
 
           {/* Buscador del historial de recaudos */}
-          <div className="card flex gap-3">
-            <div className="relative flex-1">
+          <div className="card flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[220px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
               <input
                 className="input pl-10"
-                placeholder="Buscar recaudos por ID suscripción, nombre, cédula, # recibo o # factura..."
+                placeholder="Buscar recaudos por #ID suscripción, # recibo, # factura, medidor, nombre, apellido, cédula, referencia o finca..."
                 value={qRecaudos}
                 onChange={(e) => setQRecaudos(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && load(qRecaudos)}
+                onKeyDown={(e) => e.key === 'Enter' && load(qRecaudos, 1, limitRecaudos)}
               />
             </div>
-            <button onClick={() => load(qRecaudos)} className="btn-secondary">Buscar</button>
+            <button onClick={() => load(qRecaudos, 1, limitRecaudos)} className="btn-secondary">Buscar</button>
+            <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800">
+              {totalRecaudos.toLocaleString('es-CO')} recaudos
+            </span>
           </div>
 
           <div className="card overflow-x-auto">
@@ -226,30 +267,95 @@ export default function RecaudosPage() {
                 ))}
               </tbody>
             </table>
+            <PaginationBar
+              page={pageRecaudos}
+              limit={limitRecaudos}
+              total={totalRecaudos}
+              onPageChange={(p) => load(qRecaudos, p, limitRecaudos)}
+              onLimitChange={(lim) => { setLimitRecaudos(lim); load(qRecaudos, 1, lim); }}
+            />
           </div>
         </div>
       )}
 
       {tab === 'EXCEL' && (
-        <form onSubmit={subirExcel} className="card max-w-xl space-y-4">
-          <h3 className="font-bold text-lg text-slate-900">Carga Masiva de Consignaciones Bancarias (Excel / CSV)</h3>
-          <p className="text-xs text-slate-600">
-            El archivo debe tener columnas: <code>numero_factura</code> (o <code>codigo_suscripcion</code>), <code>valor</code> y opcionalmente <code>referencia</code>.
-          </p>
-          <input type="file" accept=".xlsx,.xls,.csv" onChange={(e) => setExcelFile(e.target.files[0])} required className="text-sm" />
-          <button type="submit" className="btn-primary">
-            <Upload className="w-4 h-4" /> Procesar y Aplicar Pagos
-          </button>
-          {excelRes && (
-            <div className="p-4 rounded-xl bg-slate-50 border text-sm space-y-1">
-              <p><b>Filas leídas:</b> {excelRes.total_filas}</p>
-              <p className="text-emerald-700"><b>Pagos aplicados:</b> {excelRes.aplicados}</p>
-              {excelRes.errores?.length > 0 && (
-                <p className="text-rose-600"><b>Errores ({excelRes.errores.length}):</b> {excelRes.errores.map((e) => `Fila ${e.fila}: ${e.error}`).join(' | ')}</p>
-              )}
+        <div className="space-y-4 max-w-2xl">
+          {/* Bloque Descarga de Plantillas */}
+          <div className="card bg-sky-50/70 border-sky-200 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-base text-slate-900">1. Descargar Plantilla Excel para Pagos en Banco</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Descarga la plantilla oficial para que sea diligenciada con las consignaciones o transferencias bancarias y luego súbela abajo.
+                </p>
+              </div>
             </div>
-          )}
-        </form>
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => apiDownload('/op/recaudos/plantilla-excel', 'plantilla_pagos_banco.xlsx')}
+                className="btn-primary text-xs"
+              >
+                <Download className="w-4 h-4" /> Descargar Plantilla Excel (En Blanco)
+              </button>
+              <button
+                type="button"
+                onClick={() => apiDownload('/op/recaudos/plantilla-excel?con_pendientes=1', 'plantilla_pagos_pendientes.xlsx')}
+                className="btn-secondary text-xs border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                title="Genera el Excel precargado con las facturas que tienen saldo pendiente para que solo digites el valor de quienes pagaron"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-600" /> Descargar con Cartera Pendiente
+              </button>
+            </div>
+            <div className="bg-white/85 rounded-xl border border-sky-200 p-3 text-xs text-slate-700 space-y-1">
+              <p className="font-bold text-slate-900">Columnas de la plantilla (<code className="text-sky-700">Pagos_Banco</code>):</p>
+              <p>
+                • <b>Obligatorias:</b> <code>numero_factura</code> (o <code>codigo_suscripcion</code>) y <code>valor</code> (sin símbolos o en pesos COP).
+              </p>
+              <p>
+                • <b>Opcionales:</b> <code>fecha_pago</code> (<code>YYYY-MM-DD</code> o <code>DD/MM/YYYY</code>), <code>banco</code>, <code>referencia</code> y <code>observaciones</code>.
+              </p>
+              <p className="text-[11px] text-slate-500">
+                La hoja <b>Instrucciones</b> dentro del mismo Excel incluye ejemplos de diligenciamiento. Si usas la plantilla con cartera pendiente, digita el monto solo en los usuarios que pagaron y deja vacío el valor de los demás.
+              </p>
+            </div>
+          </div>
+
+          {/* Formulario Carga Masiva */}
+          <form onSubmit={subirExcel} className="card space-y-4">
+            <h3 className="font-bold text-base text-slate-900">2. Subir Plantilla Diligenciada (Excel / CSV)</h3>
+            <input
+              ref={excelInputRef}
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              onChange={(e) => setExcelFile(e.target.files[0])}
+              required
+              className="text-sm block w-full"
+            />
+            <button type="submit" disabled={busyExcel || !excelFile} className="btn-primary">
+              <Upload className="w-4 h-4" /> {busyExcel ? 'Procesando Pagos...' : 'Procesar y Aplicar Pagos'}
+            </button>
+            {excelRes && (
+              <div className="p-4 rounded-xl bg-slate-50 border text-sm space-y-1.5">
+                <p><b>Filas leídas:</b> {excelRes.total_filas}</p>
+                <p className="text-emerald-700"><b>Pagos aplicados:</b> {excelRes.aplicados}</p>
+                {Number(excelRes.omitidas_sin_valor || 0) > 0 && (
+                  <p className="text-slate-600"><b>Filas omitidas sin valor:</b> {excelRes.omitidas_sin_valor}</p>
+                )}
+                {excelRes.errores?.length > 0 && (
+                  <div className="text-rose-700 text-xs pt-1 space-y-0.5">
+                    <p className="font-bold">Observaciones / Errores ({excelRes.errores.length}):</p>
+                    <ul className="list-disc pl-5 space-y-0.5 max-h-40 overflow-y-auto">
+                      {excelRes.errores.map((er, idx) => (
+                        <li key={idx}>Fila {er.fila}: {er.error}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </form>
+        </div>
       )}
 
       {tab === 'PORTAL' && (

@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS usuarios (
   telefono VARCHAR(50),
   activo BOOLEAN NOT NULL DEFAULT TRUE,
   ultimo_acceso TIMESTAMPTZ,
+  password_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  debe_cambiar_clave BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -101,6 +103,85 @@ CREATE TABLE IF NOT EXISTS tenant_backups (
   creado_por INTEGER REFERENCES usuarios(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS saas_notificaciones (
+  id SERIAL PRIMARY KEY,
+  tenant_id INTEGER REFERENCES tenants(id) ON DELETE CASCADE,
+  tipo VARCHAR(30) NOT NULL DEFAULT 'GENERAL',
+  canal VARCHAR(30) NOT NULL DEFAULT 'PLATAFORMA_EMAIL',
+  asunto VARCHAR(200) NOT NULL,
+  mensaje TEXT NOT NULL,
+  destinatarios TEXT,
+  estado_envio VARCHAR(20) NOT NULL DEFAULT 'REGISTRADA',
+  enviado_por INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_saas_notif_fecha ON saas_notificaciones(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS solicitudes_registro_acueducto (
+  id SERIAL PRIMARY KEY,
+  codigo_seguimiento VARCHAR(30) UNIQUE NOT NULL,
+  nombre_acueducto VARCHAR(200) NOT NULL,
+  nit VARCHAR(40) NOT NULL,
+  codigo_sugerido VARCHAR(40) NOT NULL,
+  tipo_entidad VARCHAR(30) NOT NULL DEFAULT 'ACUEDUCTO_RURAL',
+  departamento VARCHAR(100),
+  municipio VARCHAR(100),
+  direccion TEXT,
+  representante_nombre VARCHAR(150) NOT NULL,
+  representante_documento VARCHAR(50) NOT NULL,
+  email VARCHAR(150) NOT NULL,
+  telefono VARCHAR(50) NOT NULL,
+  whatsapp VARCHAR(50),
+  admin_username VARCHAR(80) NOT NULL,
+  admin_password_hash VARCHAR(255) NOT NULL,
+  suscriptores_estimados INTEGER DEFAULT 0,
+  servicios JSONB NOT NULL DEFAULT '["ACUEDUCTO"]'::jsonb,
+  evidencias JSONB NOT NULL DEFAULT '[]'::jsonb,
+  observaciones TEXT,
+  estado VARCHAR(20) NOT NULL DEFAULT 'PENDIENTE', -- PENDIENTE, APROBADA, RECHAZADA
+  motivo_rechazo TEXT,
+  tenant_id INTEGER REFERENCES tenants(id) ON DELETE SET NULL,
+  revisado_por INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+  fecha_revision TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_solicitudes_registro_estado ON solicitudes_registro_acueducto(estado, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS plataforma_config_correo (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  smtp_host VARCHAR(150) NOT NULL DEFAULT 'smtp.office365.com',
+  smtp_port INTEGER NOT NULL DEFAULT 587,
+  smtp_secure BOOLEAN NOT NULL DEFAULT FALSE,
+  smtp_user VARCHAR(150) NOT NULL DEFAULT 'miserviciospublicos@appfuture.net',
+  smtp_pass_enc TEXT NOT NULL DEFAULT '',
+  smtp_from_name VARCHAR(150) NOT NULL DEFAULT 'MiServiciosPúblicos — Appfuture Group',
+  smtp_from_email VARCHAR(150) NOT NULL DEFAULT 'miserviciospublicos@appfuture.net',
+  activo BOOLEAN NOT NULL DEFAULT TRUE,
+  politica_cambio_clave_activa BOOLEAN NOT NULL DEFAULT TRUE,
+  politica_cambio_clave_dias INTEGER NOT NULL DEFAULT 30,
+  minutos_vigencia_codigo INTEGER NOT NULL DEFAULT 15,
+  updated_by INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS codigos_verificacion_seguridad (
+  id SERIAL PRIMARY KEY,
+  usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  proposito VARCHAR(40) NOT NULL, -- CAMBIO_CLAVE_30D, CAMBIO_CLAVE_VOLUNTARIO, RECUPERAR_CLAVE
+  codigo_hash VARCHAR(255) NOT NULL,
+  email_destino VARCHAR(150) NOT NULL,
+  intentos INTEGER NOT NULL DEFAULT 0,
+  usado BOOLEAN NOT NULL DEFAULT FALSE,
+  expira_en TIMESTAMPTZ NOT NULL,
+  ip_address VARCHAR(64),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_codigos_verif_usuario ON codigos_verificacion_seguridad(usuario_id, usado, expira_en DESC);
 
 -- ============================================================================
 -- 2. TABLAS OPERATIVAS MULTITENANT (TODAS CON tenant_id)
@@ -147,6 +228,10 @@ CREATE TABLE IF NOT EXISTS propiedades (
   estrato INTEGER DEFAULT 1,
   alto_riesgo BOOLEAN NOT NULL DEFAULT FALSE,
   coordenadas VARCHAR(100),
+  latitud NUMERIC(10,7),
+  longitud NUMERIC(10,7),
+  precision_gps NUMERIC(8,2),
+  gps_actualizado_at TIMESTAMPTZ,
   estado VARCHAR(20) NOT NULL DEFAULT 'ACTIVA', -- ACTIVA, INACTIVA, EN_CONSTRUCCION
   observaciones TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -177,8 +262,12 @@ CREATE TABLE IF NOT EXISTS ciclos (
   frecuencia_meses INTEGER NOT NULL DEFAULT 2, -- 1=Mensual, 2=Bimensual, 4=Cuatrimestral
   dia_inicio INTEGER NOT NULL DEFAULT 1,
   dia_fin INTEGER NOT NULL DEFAULT 15,
+  dias_lectura INTEGER NOT NULL DEFAULT 15,
   dias_vencimiento INTEGER NOT NULL DEFAULT 30,
   dias_suspension INTEGER NOT NULL DEFAULT 40,
+  dias_gracia_multa INTEGER NOT NULL DEFAULT 1,
+  cierre_automatico BOOLEAN NOT NULL DEFAULT FALSE,
+  mensaje_factura TEXT,
   estado VARCHAR(20) NOT NULL DEFAULT 'ACTIVO',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(tenant_id, nombre)
@@ -330,6 +419,9 @@ CREATE TABLE IF NOT EXISTS lecturas (
   origen VARCHAR(20) NOT NULL DEFAULT 'WEB', -- WEB, APP_MOVIL, IOT
   operador_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
   fecha_lectura TIMESTAMPTZ,
+  latitud NUMERIC(10,7),
+  longitud NUMERIC(10,7),
+  precision_gps NUMERIC(8,2),
   estado VARCHAR(20) NOT NULL DEFAULT 'ACTIVA', -- ACTIVA, FACTURADA, CERRADA, ANULADA
   observaciones TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -506,8 +598,13 @@ CREATE TABLE IF NOT EXISTS reglas_multas (
   reemplaza_regla_id INTEGER REFERENCES reglas_multas(id) ON DELETE SET NULL,
   activa BOOLEAN NOT NULL DEFAULT TRUE,
   ejecucion_automatica BOOLEAN NOT NULL DEFAULT TRUE,
+  fecha_inicio DATE,
+  fecha_fin DATE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE reglas_multas ADD COLUMN IF NOT EXISTS fecha_inicio DATE;
+ALTER TABLE reglas_multas ADD COLUMN IF NOT EXISTS fecha_fin DATE;
 
 CREATE TABLE IF NOT EXISTS multas_aplicadas (
   id SERIAL PRIMARY KEY,
@@ -616,6 +713,14 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_fecha ON audit_logs(tenant_id, 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_accion ON audit_logs(accion);
 CREATE INDEX IF NOT EXISTS idx_solicitudes_tenant_estado ON solicitudes_servicio(tenant_id, estado);
 
+-- Migraciones incrementales idempotentes (seguro para instalaciones existentes)
+ALTER TABLE ciclos ADD COLUMN IF NOT EXISTS dias_lectura INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE ciclos ADD COLUMN IF NOT EXISTS dias_gracia_multa INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE ciclos ADD COLUMN IF NOT EXISTS cierre_automatico BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ciclos ADD COLUMN IF NOT EXISTS mensaje_factura TEXT;
+ALTER TABLE factura_notificaciones ADD COLUMN IF NOT EXISTS ciclo_id INTEGER REFERENCES ciclos(id) ON DELETE SET NULL;
+ALTER TABLE lecturas ADD COLUMN IF NOT EXISTS motivo_ajuste TEXT;
+
 -- ============================================================================
 -- 3. ÍNDICES DE RENDIMIENTO MULTITENANT
 -- ============================================================================
@@ -628,6 +733,19 @@ CREATE INDEX IF NOT EXISTS idx_facturas_tenant_periodo ON facturas(tenant_id, pe
 CREATE INDEX IF NOT EXISTS idx_facturas_tenant_sus ON facturas(tenant_id, suscripcion_id, saldo);
 CREATE INDEX IF NOT EXISTS idx_recaudos_tenant_fecha ON recaudos(tenant_id, fecha_pago);
 CREATE INDEX IF NOT EXISTS idx_ruta_detalle_orden ON ruta_detalle(ruta_id, orden);
+CREATE INDEX IF NOT EXISTS idx_factura_detalles_factura ON factura_detalles(factura_id);
+CREATE INDEX IF NOT EXISTS idx_recaudo_detalles_recaudo ON recaudo_detalles(recaudo_id);
+CREATE INDEX IF NOT EXISTS idx_recaudo_detalles_factura ON recaudo_detalles(factura_id);
+CREATE INDEX IF NOT EXISTS idx_lecturas_tenant_sus_per ON lecturas(tenant_id, suscripcion_id, periodo_id);
+CREATE INDEX IF NOT EXISTS idx_facturas_tenant_sus_per ON facturas(tenant_id, suscripcion_id, periodo_id);
+CREATE INDEX IF NOT EXISTS idx_recaudos_tenant_fecha_desc ON recaudos(tenant_id, fecha_pago DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_suscripcion_cargos_sus_est ON suscripcion_cargos(tenant_id, suscripcion_id, estado);
+CREATE INDEX IF NOT EXISTS idx_recaudos_factura ON recaudos(factura_id);
+CREATE INDEX IF NOT EXISTS idx_recaudos_suscripcion ON recaudos(suscripcion_id);
+CREATE INDEX IF NOT EXISTS idx_facturas_lectura ON facturas(lectura_id);
+CREATE INDEX IF NOT EXISTS idx_suscripciones_tercero ON suscripciones(tercero_id);
+CREATE INDEX IF NOT EXISTS idx_suscripciones_propiedad ON suscripciones(propiedad_id);
+CREATE INDEX IF NOT EXISTS idx_propiedades_propietario ON propiedades(propietario_id);
 
 -- ============================================================================
 -- 4. FUNCIONES PL/PGSQL CORE (MEJORADAS DE porro_appfuture)

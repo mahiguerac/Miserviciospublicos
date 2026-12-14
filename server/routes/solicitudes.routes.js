@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { withTenant, withSuperAdmin } from '../db/pool.js';
 import { requireAuth, requireTenant, requireRoles } from '../middleware/auth.js';
 import { logAudit } from '../services/auditService.js';
+import { buildMultiTokenSearch, sqlFold } from '../utils/searchHelper.js';
 
 const router = Router();
 router.use(requireAuth, requireTenant);
@@ -30,6 +31,41 @@ router.get('/', async (req, res) => {
     const q = (req.query.q || '').trim();
 
     const rows = await withTenant(req.tenantId, async (client) => {
+      const params = [req.tenantId, estado, categoria];
+      const search = buildMultiTokenSearch(
+        [
+          'CAST(sol.numero_ticket AS TEXT)',
+          'CAST(s.codigo_suscripcion AS TEXT)',
+          'sol.titulo',
+          'sol.descripcion',
+          'sol.ubicacion',
+          'sol.categoria',
+          't.documento',
+          't.nombres',
+          't.apellidos',
+          'p.numero_medidor',
+          'p.direccion',
+          'ua.nombre',
+        ],
+        q,
+        params.length + 1
+      );
+      let searchClause = '';
+      let orderPrefix = '';
+      if (search.clause) {
+        params.push(...search.params);
+        searchClause = `AND ${search.clause}`;
+        params.push(search.folded);
+        const exactIdx = params.length;
+        orderPrefix = `CASE
+            WHEN CAST(sol.numero_ticket AS TEXT) = $${exactIdx}
+              OR CAST(s.codigo_suscripcion AS TEXT) = $${exactIdx} THEN 0
+            WHEN ${sqlFold('t.documento')} = $${exactIdx}
+              OR ${sqlFold('p.numero_medidor')} = $${exactIdx} THEN 1
+            ELSE 2
+          END ASC, `;
+      }
+
       const r = await client.query(
         `SELECT sol.*,
                 s.codigo_suscripcion,
@@ -46,14 +82,11 @@ router.get('/', async (req, res) => {
          WHERE sol.tenant_id = $1
            AND ($2 = '' OR sol.estado = $2)
            AND ($3 = '' OR sol.categoria = $3)
-           AND ($4 = '' OR CAST(sol.numero_ticket AS TEXT) = $4 OR sol.titulo ILIKE '%' || $4 || '%'
-                OR sol.descripcion ILIKE '%' || $4 || '%' OR COALESCE(sol.ubicacion,'') ILIKE '%' || $4 || '%'
-                OR COALESCE(t.nombres || ' ' || t.apellidos, '') ILIKE '%' || $4 || '%'
-                OR COALESCE(CAST(s.codigo_suscripcion AS TEXT), '') = $4)
-         ORDER BY CASE sol.estado WHEN 'ABIERTA' THEN 1 WHEN 'EN_PROCESO' THEN 2 WHEN 'RESUELTA' THEN 3 ELSE 4 END,
+           ${searchClause}
+         ORDER BY ${orderPrefix}CASE sol.estado WHEN 'ABIERTA' THEN 1 WHEN 'EN_PROCESO' THEN 2 WHEN 'RESUELTA' THEN 3 ELSE 4 END,
                   sol.created_at DESC
          LIMIT 200`,
-        [req.tenantId, estado, categoria, q]
+        params
       );
       return r.rows;
     });

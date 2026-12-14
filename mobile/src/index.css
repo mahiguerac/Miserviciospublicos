@@ -1,0 +1,24 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer components {
+  .m-card {
+    @apply bg-white rounded-2xl shadow-sm border border-slate-200 p-4;
+  }
+  .m-btn {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl font-bold text-sm transition active:scale-[0.98] disabled:opacity-50;
+  }
+  .m-btn-primary {
+    @apply m-btn bg-sky-600 text-white shadow-sm;
+  }
+  .m-btn-success {
+    @apply m-btn bg-emerald-600 text-white shadow-sm;
+  }
+  .m-btn-secondary {
+    @apply m-btn bg-white text-slate-700 border border-slate-300;
+  }
+  .m-input {
+    @apply w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20;
+  }
+}

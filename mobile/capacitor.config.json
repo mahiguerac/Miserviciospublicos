@@ -1,0 +1,9 @@
+{
+  "appId": "com.miserviciospublicos.movil",
+  "appName": "MiServicios Movil",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}

@@ -2,9 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { Plus, Search, Eye } from 'lucide-react';
 import { apiFetch, fmtMoney, fmtDate } from '../../api/client';
 import SearchableSelect from '../../components/SearchableSelect';
+import PaginationBar from '../../components/PaginationBar';
 
 export default function SuscripcionesPage() {
   const [rows, setRows] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
   const [ciclos, setCiclos] = useState([]);
   const [liquidaciones, setLiquidaciones] = useState([]);
   const [rutas, setRutas] = useState([]);
@@ -15,13 +19,17 @@ export default function SuscripcionesPage() {
   const [pickedTercero, setPickedTercero] = useState('');
   const [pickedPropiedad, setPickedPropiedad] = useState('');
 
-  const load = (query = q) => {
-    apiFetch(`/core/suscripciones?q=${encodeURIComponent(query)}`).then(setRows);
+  const load = (query = q, nextPage = page, nextLimit = limit) => {
+    apiFetch(`/core/suscripciones?paginated=1&page=${nextPage}&limit=${nextLimit}&q=${encodeURIComponent(query)}`).then((d) => {
+      setRows(d.items || []);
+      setTotal(d.total || 0);
+      setPage(d.page || nextPage);
+    });
     apiFetch('/core/ciclos').then((d) => setCiclos(d.ciclos));
     apiFetch('/core/tarifas').then((d) => setLiquidaciones(d.liquidaciones));
     apiFetch('/core/rutas').then(setRutas);
   };
-  useEffect(() => { load(''); }, []);
+  useEffect(() => { load('', 1, 50); }, []);
 
   async function crear(e) {
     e.preventDefault();
@@ -45,7 +53,12 @@ export default function SuscripcionesPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Suscripciones</h2>
+          <h2 className="text-2xl font-bold text-slate-900">
+            Suscripciones
+            <span className="ml-2 text-xs font-bold px-2.5 py-1 rounded-full bg-sky-100 text-sky-800 align-middle">
+              {total.toLocaleString('es-CO')} registradas
+            </span>
+          </h2>
           <p className="text-sm text-slate-500">Control central de usuarios del servicio, tarifas asignadas y seguimiento integral.</p>
         </div>
         <button onClick={() => setModalNew(true)} className="btn-primary">
@@ -56,9 +69,9 @@ export default function SuscripcionesPage() {
       <div className="card flex gap-3">
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-          <input className="input pl-10" placeholder="Buscar por ID suscripción, tercero, cédula, medidor o finca..." value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && load(q)} />
+          <input className="input pl-10" placeholder="Buscar por #ID suscripción, nombre, apellido, cédula, medidor, finca, vereda o teléfono..." value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && load(q, 1, limit)} />
         </div>
-        <button onClick={() => load(q)} className="btn-secondary">Buscar</button>
+        <button onClick={() => load(q, 1, limit)} className="btn-secondary">Buscar</button>
       </div>
 
       <div className="card overflow-x-auto">
@@ -103,6 +116,13 @@ export default function SuscripcionesPage() {
             ))}
           </tbody>
         </table>
+        <PaginationBar
+          page={page}
+          limit={limit}
+          total={total}
+          onPageChange={(p) => load(q, p, limit)}
+          onLimitChange={(lim) => { setLimit(lim); load(q, 1, lim); }}
+        />
       </div>
 
       {/* Modal Nueva Suscripción con Buscadores Inteligentes */}

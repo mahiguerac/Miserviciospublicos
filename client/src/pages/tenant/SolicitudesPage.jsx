@@ -91,7 +91,7 @@ export default function SolicitudesPage() {
       <div className="card flex flex-wrap gap-3 items-center">
         <div className="relative flex-1 min-w-[220px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-          <input className="input pl-10" placeholder="Buscar por # ticket, título, ubicación, suscripción o usuario..." value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && load(estadoFiltro, q)} />
+          <input className="input pl-10" placeholder="Buscar por # ticket, #ID suscripción, nombre, cédula, medidor, título o ubicación..." value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && load(estadoFiltro, q)} />
         </div>
         <select className="input w-44" value={estadoFiltro} onChange={(e) => { setEstadoFiltro(e.target.value); load(e.target.value, q); }}>
           <option value="">Todos los estados</option>

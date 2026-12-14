@@ -10,6 +10,7 @@
     "db:migrate": "node server/db/migrate.js",
     "db:seed": "node server/db/seed.js",
     "db:setup": "node server/db/migrate.js && node server/db/seed.js",
+    "db:import-porro": "node server/db/import_porro.js",
     "build": "npm --prefix client run build",
     "install:all": "npm install && npm --prefix client install"
   },

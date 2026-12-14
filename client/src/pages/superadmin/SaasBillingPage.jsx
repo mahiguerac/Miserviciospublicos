@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Receipt, CheckCircle2, Zap, Plus } from 'lucide-react';
+import { Receipt, CheckCircle2, Zap, Plus, Bell } from 'lucide-react';
 import { apiFetch, fmtMoney, fmtDate } from '../../api/client';
 
 export default function SaasBillingPage() {
@@ -41,6 +41,15 @@ export default function SaasBillingPage() {
     await apiFetch('/superadmin/saas-facturas', { method: 'POST', body: newForm });
     setShowNew(false);
     load();
+  }
+
+  async function notificarFactura(f) {
+    try {
+      const res = await apiFetch(`/superadmin/saas-facturas/${f.id}/notificar`, { method: 'POST' });
+      alert(`Notificación registrada (${res.estado_envio}) para ${f.tenant_codigo}.`);
+    } catch (err) {
+      alert(err.message);
+    }
   }
 
   return (
@@ -99,11 +108,16 @@ export default function SaasBillingPage() {
                   </span>
                   {f.referencia_pago && <p className="text-[11px] text-slate-400 mt-0.5">Ref: {f.referencia_pago}</p>}
                 </td>
-                <td className="py-3 text-right">
+                <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
                   {f.estado !== 'PAGADA' && (
-                    <button onClick={() => marcarPagada(f)} className="btn-success text-xs py-1.5 px-3">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Registrar Pago
-                    </button>
+                    <>
+                      <button onClick={() => notificarFactura(f)} className="btn-secondary text-xs py-1.5 px-2.5" title="Enviar recordatorio de cobro">
+                        <Bell className="w-3.5 h-3.5" /> Notificar
+                      </button>
+                      <button onClick={() => marcarPagada(f)} className="btn-success text-xs py-1.5 px-3">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Registrar Pago
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>

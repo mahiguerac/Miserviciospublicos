@@ -4,6 +4,7 @@ import path from 'path';
 import multer from 'multer';
 import { withSuperAdmin } from '../db/pool.js';
 import { generarFacturaPDF } from '../services/pdfInvoice.js';
+import bwipjs from 'bwip-js';
 
 const router = Router();
 
@@ -47,7 +48,7 @@ router.post('/consultar', async (req, res) => {
     }
 
     const data = await withSuperAdmin(async (client) => {
-      const tRes = await client.query(`SELECT id, nombre, nit, municipio, configuracion FROM tenants WHERE id = $1 AND estado = 'ACTIVO'`, [tenant_id]);
+      const tRes = await client.query(`SELECT id, nombre, nit, municipio, logo_url, configuracion FROM tenants WHERE id = $1 AND estado = 'ACTIVO'`, [tenant_id]);
       if (tRes.rows.length === 0) throw new Error('Acueducto no encontrado');
 
       const sRes = await client.query(
@@ -84,14 +85,20 @@ router.post('/consultar', async (req, res) => {
         [tenant_id, sus.id]
       );
 
+      const cfg = tRes.rows[0].configuracion || {};
       return {
         tenant: {
           id: tRes.rows[0].id,
           nombre: tRes.rows[0].nombre,
           nit: tRes.rows[0].nit,
-          pago_electronico_activo: Boolean(tRes.rows[0].configuracion?.pago_electronico_activo),
-          pasarela_url: tRes.rows[0].configuracion?.pasarela_url || '',
-          cuentas_bancarias: tRes.rows[0].configuracion?.cuentas_bancarias || '',
+          logo_url: tRes.rows[0].logo_url || cfg.logo_url || '',
+          pago_electronico_activo: Boolean(cfg.pago_electronico_activo),
+          pasarela_url: cfg.pasarela_url || '',
+          cuentas_bancarias: cfg.cuentas_bancarias || '',
+          qr_habilitado: Boolean(cfg.qr_habilitado !== false && (cfg.qr_pago_url || cfg.qr_pago_texto)),
+          qr_pago_url: cfg.qr_pago_url || '',
+          qr_pago_texto: cfg.qr_pago_texto || '',
+          qr_pago_etiqueta: cfg.qr_pago_etiqueta || 'Escanea para pagar (Bancolombia / Bold)',
         },
         suscripcion: sus,
         facturas: fRes.rows,
@@ -158,6 +165,22 @@ router.get('/factura/:id/pdf', async (req, res) => {
     return res.send(pdfBuf);
   } catch (err) {
     return res.status(403).json({ error: err.message });
+  }
+});
+
+// Imagen PNG del QR de pago del acueducto (generado dinámicamente desde qr_pago_texto)
+router.get('/qr/:tenantId', async (req, res) => {
+  try {
+    const tRes = await withSuperAdmin((client) =>
+      client.query(`SELECT configuracion FROM tenants WHERE id = $1`, [req.params.tenantId])
+    );
+    const cfg = tRes.rows[0]?.configuracion || {};
+    if (!cfg.qr_pago_texto) return res.status(404).send('Sin QR configurado');
+    const png = await bwipjs.toBuffer({ bcid: 'qrcode', text: String(cfg.qr_pago_texto), scale: 4 });
+    res.setHeader('Content-Type', 'image/png');
+    return res.send(png);
+  } catch (err) {
+    return res.status(400).send(err.message);
   }
 });
 

@@ -1,18 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search, Edit3, Mail, Phone } from 'lucide-react';
 import { apiFetch } from '../../api/client';
+import PaginationBar from '../../components/PaginationBar';
 
 const empty = { tipo_documento: 'CC', documento: '', nombres: '', apellidos: '', correo: '', telefono: '', whatsapp: '', direccion: '', clasificacion: 'PROPIETARIO' };
 
 export default function TercerosPage() {
   const [rows, setRows] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
   const [q, setQ] = useState('');
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(empty);
 
-  const load = (query = q) => apiFetch(`/core/terceros?q=${encodeURIComponent(query)}`).then(setRows);
-  useEffect(() => { load(''); }, []);
+  const load = (query = q, nextPage = page, nextLimit = limit) =>
+    apiFetch(`/core/terceros?paginated=1&page=${nextPage}&limit=${nextLimit}&q=${encodeURIComponent(query)}`).then((d) => {
+      setRows(d.items || []);
+      setTotal(d.total || 0);
+      setPage(d.page || nextPage);
+    });
+  useEffect(() => { load('', 1, 50); }, []);
 
   async function save(e) {
     e.preventDefault();
@@ -30,7 +39,12 @@ export default function TercerosPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Terceros (Propietarios y Usuarios)</h2>
+          <h2 className="text-2xl font-bold text-slate-900">
+            Terceros (Propietarios y Usuarios)
+            <span className="ml-2 text-xs font-bold px-2.5 py-1 rounded-full bg-sky-100 text-sky-800 align-middle">
+              {total.toLocaleString('es-CO')} registrados
+            </span>
+          </h2>
           <p className="text-sm text-slate-500">Un tercero puede tener múltiples predios y suscripciones registradas.</p>
         </div>
         <button onClick={() => { setEditing(null); setForm(empty); setModal(true); }} className="btn-primary">
@@ -43,13 +57,13 @@ export default function TercerosPage() {
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
           <input
             className="input pl-10"
-            placeholder="Buscar por nombre, apellido o documento..."
+            placeholder="Buscar por ID suscripción, nombre, apellido, documento, medidor, teléfono o dirección..."
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && load(q)}
+            onKeyDown={(e) => e.key === 'Enter' && load(q, 1, limit)}
           />
         </div>
-        <button onClick={() => load(q)} className="btn-secondary">Buscar</button>
+        <button onClick={() => load(q, 1, limit)} className="btn-secondary">Buscar</button>
       </div>
 
       <div className="card overflow-x-auto">
@@ -88,6 +102,13 @@ export default function TercerosPage() {
             ))}
           </tbody>
         </table>
+        <PaginationBar
+          page={page}
+          limit={limit}
+          total={total}
+          onPageChange={(p) => load(q, p, limit)}
+          onLimitChange={(lim) => { setLimit(lim); load(q, 1, lim); }}
+        />
       </div>
 
       {modal && (

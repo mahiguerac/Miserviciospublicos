@@ -122,20 +122,54 @@ export default function PortalPublicoPage() {
         {resultado && (
           <div className="space-y-6">
             <div className="card bg-gradient-to-r from-sky-50 to-white border-sky-200">
-              <div className="flex flex-wrap justify-between gap-4">
-                <div>
-                  <p className="text-xs font-semibold text-sky-700 uppercase">{resultado.tenant.nombre}</p>
-                  <h2 className="text-xl font-bold text-slate-900 mt-0.5">{resultado.suscripcion.tercero_nombre}</h2>
-                  <p className="text-sm text-slate-600">
-                    Suscripción #{resultado.suscripcion.codigo_suscripcion} • Medidor: {resultado.suscripcion.numero_medidor} • {resultado.suscripcion.direccion}
-                  </p>
-                </div>
-                {resultado.tenant.cuentas_bancarias && (
-                  <div className="max-w-sm bg-white p-3 rounded-xl border border-slate-200 text-xs text-slate-600">
-                    <p className="font-bold text-slate-800 mb-1">Información de Pago:</p>
-                    {resultado.tenant.cuentas_bancarias}
+              <div className="flex flex-wrap justify-between items-center gap-4">
+                <div className="flex items-center gap-3">
+                  {resultado.tenant.logo_url && (
+                    <img src={resultado.tenant.logo_url} alt="Logo" className="w-14 h-14 object-contain rounded-xl bg-white border p-1" />
+                  )}
+                  <div>
+                    <p className="text-xs font-semibold text-sky-700 uppercase">{resultado.tenant.nombre}</p>
+                    <h2 className="text-xl font-bold text-slate-900 mt-0.5">{resultado.suscripcion.tercero_nombre}</h2>
+                    <p className="text-sm text-slate-600">
+                      Suscripción #{resultado.suscripcion.codigo_suscripcion} • Medidor: {resultado.suscripcion.numero_medidor} • {resultado.suscripcion.direccion}
+                    </p>
                   </div>
-                )}
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  {resultado.tenant.qr_habilitado && (
+                    <div className="bg-white p-3 rounded-2xl border border-slate-200 text-center shadow-sm">
+                      <img
+                        src={resultado.tenant.qr_pago_url || `/api/portal/qr/${resultado.tenant.id}`}
+                        alt="QR de Pago"
+                        className="w-44 h-44 object-contain mx-auto"
+                      />
+                      <p className="text-[11px] font-bold text-sky-800 mt-1.5 max-w-[176px] mx-auto">
+                        {resultado.tenant.qr_pago_etiqueta}
+                      </p>
+                    </div>
+                  )}
+                  {resultado.tenant.cuentas_bancarias && (
+                    <div className="max-w-xs bg-white p-3 rounded-xl border border-slate-200 text-xs text-slate-600 space-y-2">
+                      <div>
+                        <p className="font-bold text-slate-800 mb-1">Información de Pago:</p>
+                        <p>{resultado.tenant.cuentas_bancarias}</p>
+                      </div>
+                      {!resultado.tenant.pago_electronico_activo && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const pendiente = resultado.facturas.find((x) => Number(x.saldo) > 0) || resultado.facturas[0];
+                            setSoporteModal(pendiente || { id: null, numero_factura: 'Abono' });
+                            setValorReportado(pendiente ? String(pendiente.saldo) : '');
+                          }}
+                          className="btn-primary w-full text-xs py-1.5"
+                        >
+                          <Upload className="w-3.5 h-3.5" /> Reportar Pago / Consignación
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 

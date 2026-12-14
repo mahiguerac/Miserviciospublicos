@@ -4,9 +4,11 @@ import * as XLSX from 'xlsx';
 import { withTenant, withSuperAdmin } from '../db/pool.js';
 import { requireAuth, requireTenant, requireRoles } from '../middleware/auth.js';
 import { liquidarSuscripcion } from '../services/billingEngine.js';
-import { ejecutarMultasProgramadas } from '../services/finesEngine.js';
+import { ejecutarMultasProgramadas, ensureMultasSchema } from '../services/finesEngine.js';
 import { generarFacturaPDF } from '../services/pdfInvoice.js';
 import { logAudit } from '../services/auditService.js';
+import { buildMultiTokenSearch, normalizeSearchQuery, sqlFold } from '../utils/searchHelper.js';
+import { ensureGpsSchema, parseCoordPair } from '../services/gpsSchema.js';
 
 const ADMIN_ONLY = requireRoles('TENANT_ADMIN');
 const ADMIN_OR_GESTOR = requireRoles('TENANT_ADMIN', 'GESTOR', 'OPERADOR_CAJA', 'CONTADOR');
@@ -92,6 +94,13 @@ router.post('/iot/lectura', async (req, res) => {
 // Todas las rutas siguientes requieren autenticación y tenant
 router.use(requireAuth, requireTenant);
 
+function parsePagination(query, defaultLimit = 50) {
+  const paginated = query.paginated === '1';
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const limit = Math.min(200, Math.max(1, parseInt(query.limit, 10) || defaultLimit));
+  return { paginated, page, limit, offset: (page - 1) * limit };
+}
+
 // ============================================================================
 // LECTURAS (REGISTRO, CORRECCIÓN DE LECTURA ANTERIOR/ACTUAL)
 // ============================================================================
@@ -99,46 +108,142 @@ router.get('/lecturas', async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
     const periodoId = req.query.periodo_id ? Number(req.query.periodo_id) : null;
-    const rows = await withTenant(req.tenantId, async (client) => {
+    const { paginated, page, limit, offset } = parsePagination(req.query, 50);
+    const data = await withTenant(req.tenantId, async (client) => {
+      await ensureGpsSchema(client);
+      const effLimit = paginated ? limit : (parseInt(req.query.limit, 10) || 300);
+      const effOffset = paginated ? offset : 0;
+      const { folded, tokens } = normalizeSearchQuery(q);
+
+      if (tokens.length === 0) {
+        const params = [req.tenantId];
+        const clauses = ['l.tenant_id = $1'];
+        if (periodoId) {
+          params.push(periodoId);
+          clauses.push(`l.periodo_id = $${params.length}`);
+        }
+        const whereSql = clauses.join(' AND ');
+        let total = null;
+        if (paginated) {
+          const cntRes = await client.query(`SELECT COUNT(*)::int AS total FROM lecturas l WHERE ${whereSql}`, params);
+          total = cntRes.rows[0].total;
+        }
+        const limitIdx = params.length + 1;
+        const offsetIdx = params.length + 2;
+        const r = await client.query(
+          `SELECT l.*, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento,
+                  p.direccion, p.numero_medidor AS propiedad_medidor, p.latitud AS propiedad_latitud, p.longitud AS propiedad_longitud,
+                  b.nombre AS barrio_nombre, per.nombre AS periodo_nombre
+           FROM lecturas l
+           INNER JOIN suscripciones s ON s.id = l.suscripcion_id
+           INNER JOIN terceros t ON t.id = s.tercero_id
+           INNER JOIN propiedades p ON p.id = l.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           INNER JOIN periodos per ON per.id = l.periodo_id
+           WHERE ${whereSql}
+           ORDER BY per.numero_periodo DESC, s.codigo_suscripcion ASC
+           LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+          [...params, effLimit, effOffset]
+        );
+        if (!paginated) return r.rows;
+        return { items: r.rows, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
+      }
+
+      const params = [req.tenantId];
+      const clauses = ['l.tenant_id = $1'];
+      if (periodoId) {
+        params.push(periodoId);
+        clauses.push(`l.periodo_id = $${params.length}`);
+      }
+      for (const tok of tokens) {
+        params.push(`%${tok}%`);
+        const ti = params.length;
+        clauses.push(`(sus.sus_txt LIKE $${ti} OR pers.per_txt LIKE $${ti} OR ${sqlFold('l.numero_medidor')} LIKE $${ti} OR ${sqlFold('l.novedad')} LIKE $${ti} OR ${sqlFold('l.observaciones')} LIKE $${ti})`);
+      }
+      params.push(folded);
+      const exactIdx = params.length;
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
+
       const r = await client.query(
-        `SELECT l.*, s.codigo_suscripcion,
-                TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento,
-                p.direccion, p.numero_medidor AS propiedad_medidor, per.nombre AS periodo_nombre
+        `WITH sus AS (
+           SELECT s.id, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento,
+                  p.direccion, p.numero_medidor AS propiedad_medidor, p.latitud AS propiedad_latitud, p.longitud AS propiedad_longitud,
+                  b.nombre AS barrio_nombre,
+                  ${sqlFold('p.numero_medidor')} AS fold_med,
+                  ${sqlFold('t.documento')} AS fold_doc,
+                  ${sqlFold('t.nombres')} AS fold_nom,
+                  ${sqlFold('t.apellidos')} AS fold_ape,
+                  ${sqlFold("concat_ws(' ', CAST(s.codigo_suscripcion AS TEXT), t.documento, t.nombres, t.apellidos, t.telefono, t.whatsapp, p.numero_medidor, p.direccion, b.nombre)")} AS sus_txt
+           FROM suscripciones s
+           INNER JOIN terceros t ON t.id = s.tercero_id
+           INNER JOIN propiedades p ON p.id = s.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           WHERE s.tenant_id = $1
+           OFFSET 0
+         ),
+         pers AS (
+           SELECT per.id, per.nombre, per.numero_periodo, ${sqlFold('per.nombre')} AS per_txt
+           FROM periodos per
+           WHERE per.tenant_id = $1
+           OFFSET 0
+         )
+         SELECT l.*, sus.codigo_suscripcion, sus.tercero_nombre, sus.tercero_documento,
+                sus.direccion, sus.propiedad_medidor, sus.propiedad_latitud, sus.propiedad_longitud, sus.barrio_nombre, pers.nombre AS periodo_nombre
+                ${paginated ? ', COUNT(*) OVER()::int AS _total_count' : ''}
          FROM lecturas l
-         INNER JOIN suscripciones s ON s.id = l.suscripcion_id
-         INNER JOIN terceros t ON t.id = s.tercero_id
-         INNER JOIN propiedades p ON p.id = l.propiedad_id
-         INNER JOIN periodos per ON per.id = l.periodo_id
-         WHERE l.tenant_id = $1
-           AND ($2::int IS NULL OR l.periodo_id = $2)
-           AND ($3 = '' OR CAST(s.codigo_suscripcion AS TEXT) = $3 OR p.numero_medidor ILIKE '%' || $3 || '%'
-                OR t.nombres ILIKE '%' || $3 || '%' OR t.apellidos ILIKE '%' || $3 || '%' OR t.documento ILIKE '%' || $3 || '%')
-         ORDER BY per.numero_periodo DESC, s.codigo_suscripcion ASC
-         LIMIT 300`,
-        [req.tenantId, periodoId, q]
+         INNER JOIN sus ON sus.id = l.suscripcion_id
+         INNER JOIN pers ON pers.id = l.periodo_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY CASE
+             WHEN CAST(sus.codigo_suscripcion AS TEXT) = $${exactIdx} THEN 0
+             WHEN sus.fold_med = $${exactIdx} OR ${sqlFold('l.numero_medidor')} = $${exactIdx} OR sus.fold_doc = $${exactIdx} THEN 1
+             WHEN CAST(sus.codigo_suscripcion AS TEXT) LIKE $${exactIdx} || '%' OR sus.fold_med LIKE $${exactIdx} || '%' OR sus.fold_doc LIKE $${exactIdx} || '%' THEN 2
+             WHEN sus.fold_nom LIKE $${exactIdx} || '%' OR sus.fold_ape LIKE $${exactIdx} || '%' THEN 3
+             ELSE 4
+           END ASC, pers.numero_periodo DESC, sus.codigo_suscripcion ASC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        [...params, effLimit, effOffset]
       );
-      return r.rows;
+      if (!paginated) return r.rows;
+      const total = r.rows[0]?._total_count || 0;
+      const items = r.rows.map(({ _total_count, ...row }) => row);
+      return { items, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
     });
-    return res.json(rows);
+    return res.json(data);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-router.put('/lecturas/:id', async (req, res) => {
+router.put('/lecturas/:id', ADMIN_OR_GESTOR, async (req, res) => {
   try {
-    const { lectura_anterior, lectura_actual, novedad, limpieza_medidor, observaciones } = req.body;
-    const updated = await withTenant(req.tenantId, async (client) => {
-      const cur = await client.query(`SELECT * FROM lecturas WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.tenantId]);
+    const { lectura_anterior, lectura_actual, novedad, limpieza_medidor, observaciones, motivo_ajuste, actualizar_factura, latitud, longitud, precision_gps } = req.body;
+    const outcome = await withSuperAdmin(async (client) => {
+      await ensureGpsSchema(client);
+      const cur = await client.query(
+        `SELECT l.*, per.estado AS periodo_estado
+         FROM lecturas l
+         INNER JOIN periodos per ON per.id = l.periodo_id
+         WHERE l.id = $1 AND l.tenant_id = $2`,
+        [req.params.id, req.tenantId]
+      );
       if (cur.rows.length === 0) throw new Error('Lectura no encontrada');
       const l = cur.rows[0];
-      if (l.estado === 'CERRADA') throw new Error('No se puede modificar una lectura de un período cerrado');
+      if (l.estado === 'CERRADA' || l.periodo_estado === 'CERRADO') {
+        throw new Error('El período está cerrado; no se pueden modificar lecturas');
+      }
 
-      const lAnt = lectura_anterior !== undefined ? Number(lectura_anterior) : Number(l.lectura_anterior);
-      const lAct = lectura_actual !== undefined ? Number(lectura_actual) : Number(l.lectura_actual);
+      const lAnt = lectura_anterior !== undefined && lectura_anterior !== '' ? Number(lectura_anterior) : Number(l.lectura_anterior);
+      const lAct = lectura_actual !== undefined && lectura_actual !== '' ? Number(lectura_actual) : Number(l.lectura_actual);
       const consumo = Math.max(0, (lAct - lAnt) * Number(l.factor_correccion || 1));
       const prom = Number(l.promedio_consumo || 0);
       const desviacion = prom > 0 ? Math.round(((consumo - prom) / prom) * 100) : 0;
+
+      const coords = parseCoordPair(latitud, longitud);
+      const precGps = precision_gps !== undefined && precision_gps !== null && precision_gps !== '' ? Number(Number(precision_gps).toFixed(2)) : null;
 
       const r = await client.query(
         `UPDATE lecturas SET
@@ -152,13 +257,73 @@ router.put('/lecturas/:id', async (req, res) => {
           fecha_lectura = COALESCE(fecha_lectura, NOW()),
           operador_id = $7,
           observaciones = $8,
+          motivo_ajuste = COALESCE($9, motivo_ajuste),
+          latitud = COALESCE($10, latitud),
+          longitud = COALESCE($11, longitud),
+          precision_gps = COALESCE($12, precision_gps),
           updated_at = NOW()
-         WHERE id = $9 RETURNING *`,
-        [lAnt, lAct, consumo, desviacion, novedad || null, limpieza_medidor, req.user.id, observaciones || null, l.id]
+         WHERE id = $13 RETURNING *`,
+        [
+          lAnt, lAct, consumo, desviacion, novedad || null, limpieza_medidor,
+          req.user.id, observaciones || null, motivo_ajuste || null,
+          coords ? coords.lat : null, coords ? coords.lng : null, precGps, l.id,
+        ]
       );
-      return r.rows[0];
+      const lecturaActualizada = r.rows[0];
+
+      let nuevaFactura = null;
+      let facturaAnulada = null;
+      if (actualizar_factura) {
+        const facRes = await client.query(
+          `SELECT * FROM facturas
+           WHERE tenant_id = $1 AND suscripcion_id = $2 AND periodo_id = $3 AND estado <> 'ANULADA'
+           ORDER BY id DESC LIMIT 1`,
+          [req.tenantId, l.suscripcion_id, l.periodo_id]
+        );
+        if (facRes.rows.length > 0) {
+          const oldFac = facRes.rows[0];
+          if (Number(oldFac.valor_pagado) > 0) {
+            throw new Error(`La lectura se guardó pero la factura #${oldFac.numero_factura} ya tiene pagos aplicados; realice nota crédito/débito.`);
+          }
+          await client.query(`UPDATE facturas SET estado = 'ANULADA', saldo = 0, updated_at = NOW() WHERE id = $1`, [oldFac.id]);
+          facturaAnulada = oldFac.numero_factura;
+          const tRes = await client.query(`SELECT * FROM tenants WHERE id = $1`, [req.tenantId]);
+          const liq = await liquidarSuscripcion(client, {
+            tenant: tRes.rows[0],
+            suscripcionId: l.suscripcion_id,
+            periodoId: l.periodo_id,
+            usuarioId: req.user.id,
+            estadoInicial: 'EMITIDA',
+            origen: 'WEB',
+          });
+          nuevaFactura = liq.factura;
+        }
+      }
+
+      return { before: l, after: lecturaActualizada, facturaAnulada, nuevaFactura };
     });
-    return res.json(updated);
+
+    await logAudit(req, {
+      accion: 'AJUSTAR_LECTURA',
+      entidad: 'lecturas',
+      entidadId: req.params.id,
+      resumen: `Ajustó lectura de suscripción #${outcome.after.suscripcion_id} (${outcome.before.lectura_anterior}->${outcome.before.lectura_actual} => ${outcome.after.lectura_anterior}->${outcome.after.lectura_actual}). Motivo: ${motivo_ajuste || 'Registro/corrección'}${outcome.nuevaFactura ? `. Reliquidada Fac #${outcome.nuevaFactura.numero_factura}` : ''}`,
+      datosAnteriores: {
+        lectura_anterior: outcome.before.lectura_anterior,
+        lectura_actual: outcome.before.lectura_actual,
+        consumo: outcome.before.consumo,
+      },
+      datosNuevos: {
+        lectura_anterior: outcome.after.lectura_anterior,
+        lectura_actual: outcome.after.lectura_actual,
+        consumo: outcome.after.consumo,
+        motivo_ajuste,
+        factura_anulada: outcome.facturaAnulada,
+        nueva_factura: outcome.nuevaFactura?.numero_factura || null,
+      },
+    });
+
+    return res.json({ ...outcome.after, nueva_factura: outcome.nuevaFactura });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -172,33 +337,123 @@ router.get('/facturas', async (req, res) => {
     const q = (req.query.q || '').trim();
     const periodoId = req.query.periodo_id ? Number(req.query.periodo_id) : null;
     const estado = (req.query.estado || '').trim();
-    const rows = await withTenant(req.tenantId, async (client) => {
+    const { paginated, page, limit, offset } = parsePagination(req.query, 50);
+    const data = await withTenant(req.tenantId, async (client) => {
+      const effLimit = paginated ? limit : (parseInt(req.query.limit, 10) || 100);
+      const effOffset = paginated ? offset : 0;
+      const { folded, tokens } = normalizeSearchQuery(q);
+
+      if (tokens.length === 0) {
+        const params = [req.tenantId];
+        const clauses = ['f.tenant_id = $1'];
+        if (periodoId) {
+          params.push(periodoId);
+          clauses.push(`f.periodo_id = $${params.length}`);
+        }
+        if (estado) {
+          params.push(estado);
+          clauses.push(`f.estado = $${params.length}`);
+        }
+        const whereSql = clauses.join(' AND ');
+        let total = null;
+        if (paginated) {
+          const cntRes = await client.query(`SELECT COUNT(*)::int AS total FROM facturas f WHERE ${whereSql}`, params);
+          total = cntRes.rows[0].total;
+        }
+        const limitIdx = params.length + 1;
+        const offsetIdx = params.length + 2;
+        const r = await client.query(
+          `SELECT f.*, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento, t.correo, t.whatsapp,
+                  p.numero_medidor, p.direccion, b.nombre AS barrio_nombre,
+                  per.nombre AS periodo_nombre, l.nombre AS liquidacion_nombre
+           FROM facturas f
+           INNER JOIN suscripciones s ON s.id = f.suscripcion_id
+           INNER JOIN terceros t ON t.id = f.tercero_id
+           INNER JOIN propiedades p ON p.id = s.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           INNER JOIN periodos per ON per.id = f.periodo_id
+           LEFT JOIN liquidaciones l ON l.id = f.liquidacion_id
+           WHERE ${whereSql}
+           ORDER BY f.id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+          [...params, effLimit, effOffset]
+        );
+        if (!paginated) return r.rows;
+        return { items: r.rows, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
+      }
+
+      const params = [req.tenantId];
+      const clauses = ['f.tenant_id = $1'];
+      if (periodoId) {
+        params.push(periodoId);
+        clauses.push(`f.periodo_id = $${params.length}`);
+      }
+      if (estado) {
+        params.push(estado);
+        clauses.push(`f.estado = $${params.length}`);
+      }
+      for (const tok of tokens) {
+        params.push(`%${tok}%`);
+        const ti = params.length;
+        clauses.push(`(sus.sus_txt LIKE $${ti} OR pers.per_txt LIKE $${ti} OR CAST(f.numero_factura AS TEXT) LIKE $${ti} OR lower(COALESCE(f.codigo_barras,'')) LIKE $${ti} OR lower(COALESCE(f.estado,'')) LIKE $${ti})`);
+      }
+      params.push(folded);
+      const exactIdx = params.length;
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
+
       const r = await client.query(
-        `SELECT f.*, s.codigo_suscripcion,
-                TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento, t.correo, t.whatsapp,
-                p.numero_medidor, p.direccion, b.nombre AS barrio_nombre,
-                per.nombre AS periodo_nombre, l.nombre AS liquidacion_nombre
+        `WITH sus AS (
+           SELECT s.id, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento, t.correo, t.whatsapp,
+                  p.numero_medidor, p.direccion, b.nombre AS barrio_nombre,
+                  ${sqlFold('p.numero_medidor')} AS fold_med,
+                  ${sqlFold('t.documento')} AS fold_doc,
+                  ${sqlFold('t.nombres')} AS fold_nom,
+                  ${sqlFold('t.apellidos')} AS fold_ape,
+                  ${sqlFold("concat_ws(' ', CAST(s.codigo_suscripcion AS TEXT), t.documento, t.nombres, t.apellidos, t.telefono, t.whatsapp, p.numero_medidor, p.direccion, b.nombre)")} AS sus_txt
+           FROM suscripciones s
+           INNER JOIN terceros t ON t.id = s.tercero_id
+           INNER JOIN propiedades p ON p.id = s.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           WHERE s.tenant_id = $1
+           OFFSET 0
+         ),
+         pers AS (
+           SELECT per.id, per.nombre, ${sqlFold('per.nombre')} AS per_txt
+           FROM periodos per
+           WHERE per.tenant_id = $1
+           OFFSET 0
+         )
+         SELECT f.*, sus.codigo_suscripcion, sus.tercero_nombre, sus.tercero_documento, sus.correo, sus.whatsapp,
+                sus.numero_medidor, sus.direccion, sus.barrio_nombre,
+                pers.nombre AS periodo_nombre, l.nombre AS liquidacion_nombre
+                ${paginated ? ', COUNT(*) OVER()::int AS _total_count' : ''}
          FROM facturas f
-         INNER JOIN suscripciones s ON s.id = f.suscripcion_id
-         INNER JOIN terceros t ON t.id = f.tercero_id
-         INNER JOIN propiedades p ON p.id = s.propiedad_id
-         LEFT JOIN barrios b ON b.id = p.barrio_id
-         INNER JOIN periodos per ON per.id = f.periodo_id
+         INNER JOIN sus ON sus.id = f.suscripcion_id
+         INNER JOIN pers ON pers.id = f.periodo_id
          LEFT JOIN liquidaciones l ON l.id = f.liquidacion_id
-         WHERE f.tenant_id = $1
-           AND ($2::int IS NULL OR f.periodo_id = $2)
-           AND ($3 = '' OR f.estado = $3)
-           AND ($4 = '' OR CAST(f.numero_factura AS TEXT) = $4 OR CAST(s.codigo_suscripcion AS TEXT) = $4
-                OR f.codigo_barras = $4 OR t.documento ILIKE '%' || $4 || '%'
-                OR t.nombres ILIKE '%' || $4 || '%' OR t.apellidos ILIKE '%' || $4 || '%'
-                OR (t.nombres || ' ' || t.apellidos) ILIKE '%' || $4 || '%'
-                OR p.numero_medidor ILIKE '%' || $4 || '%' OR p.direccion ILIKE '%' || $4 || '%')
-         ORDER BY f.id DESC LIMIT 100`,
-        [req.tenantId, periodoId, estado, q]
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY CASE
+             WHEN CAST(f.numero_factura AS TEXT) = $${exactIdx} OR lower(COALESCE(f.codigo_barras,'')) = $${exactIdx} THEN 0
+             WHEN CAST(sus.codigo_suscripcion AS TEXT) = $${exactIdx} THEN 1
+             WHEN sus.fold_med = $${exactIdx} OR sus.fold_doc = $${exactIdx} THEN 2
+             WHEN CAST(f.numero_factura AS TEXT) LIKE $${exactIdx} || '%'
+               OR CAST(sus.codigo_suscripcion AS TEXT) LIKE $${exactIdx} || '%'
+               OR sus.fold_med LIKE $${exactIdx} || '%'
+               OR sus.fold_doc LIKE $${exactIdx} || '%' THEN 3
+             WHEN sus.fold_nom LIKE $${exactIdx} || '%' OR sus.fold_ape LIKE $${exactIdx} || '%' THEN 4
+             ELSE 5
+           END ASC, f.id DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        [...params, effLimit, effOffset]
       );
-      return r.rows;
+      if (!paginated) return r.rows;
+      const total = r.rows[0]?._total_count || 0;
+      const items = r.rows.map(({ _total_count, ...row }) => row);
+      return { items, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
     });
-    return res.json(rows);
+    return res.json(data);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -229,11 +484,16 @@ router.post('/facturas/preliquidar', async (req, res) => {
       let targetPeriodoId = periodo_id;
       if (!targetPeriodoId && ciclo_id) {
         const pRes = await client.query(
-          `SELECT id FROM periodos WHERE tenant_id = $1 AND ciclo_id = $2 AND estado = 'ACTIVO' LIMIT 1`,
+          `SELECT id, estado FROM periodos WHERE tenant_id = $1 AND ciclo_id = $2 AND estado = 'ACTIVO' LIMIT 1`,
           [req.tenantId, ciclo_id]
         );
         if (pRes.rows.length === 0) throw new Error('No hay período activo para el ciclo seleccionado');
         targetPeriodoId = pRes.rows[0].id;
+      } else if (targetPeriodoId) {
+        const pCheck = await client.query(`SELECT estado FROM periodos WHERE id = $1 AND tenant_id = $2`, [targetPeriodoId, req.tenantId]);
+        if (pCheck.rows[0]?.estado === 'CERRADO') {
+          throw new Error('El período seleccionado ya está cerrado; no se pueden generar facturas en él');
+        }
       }
 
       let susIds = [];
@@ -264,6 +524,125 @@ router.post('/facturas/preliquidar', async (req, res) => {
       return { ok: true, creadas, omitidas, periodo_id: targetPeriodoId };
     });
     return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// Reversar facturación emitida/borrador sin pagos del período activo (ej. si se preliquidó en oficina antes de usar la App Móvil)
+router.post('/facturas/reversar-periodo', ADMIN_ONLY, async (req, res) => {
+  try {
+    const { ciclo_id, periodo_id, motivo } = req.body || {};
+    const result = await withSuperAdmin(async (client) => {
+      let targetPeriodo = null;
+      if (periodo_id) {
+        const pRes = await client.query(`SELECT * FROM periodos WHERE id = $1 AND tenant_id = $2`, [periodo_id, req.tenantId]);
+        targetPeriodo = pRes.rows[0] || null;
+      } else if (ciclo_id) {
+        const pRes = await client.query(
+          `SELECT * FROM periodos WHERE tenant_id = $1 AND ciclo_id = $2 AND estado = 'ACTIVO' ORDER BY numero_periodo DESC LIMIT 1`,
+          [req.tenantId, ciclo_id]
+        );
+        targetPeriodo = pRes.rows[0] || null;
+      } else {
+        const pRes = await client.query(
+          `SELECT * FROM periodos WHERE tenant_id = $1 AND estado = 'ACTIVO' ORDER BY numero_periodo DESC LIMIT 1`,
+          [req.tenantId]
+        );
+        targetPeriodo = pRes.rows[0] || null;
+      }
+
+      if (!targetPeriodo) throw new Error('No se encontró un período activo para reversar.');
+      if (targetPeriodo.estado === 'CERRADO') {
+        throw new Error(`El período "${targetPeriodo.nombre}" ya está CERRADO. Primero revierte el cierre de período en Configuración > Ciclos.`);
+      }
+
+      const facRes = await client.query(
+        `SELECT f.id, f.suscripcion_id, f.lectura_id, f.valor_pagado, f.estado
+         FROM facturas f
+         WHERE f.tenant_id = $1 AND f.periodo_id = $2`,
+        [req.tenantId, targetPeriodo.id]
+      );
+      if (facRes.rowCount === 0) {
+        throw new Error(`El período "${targetPeriodo.nombre}" no tiene facturas registradas para reversar.`);
+      }
+
+      const reversablesIds = [];
+      const susIds = new Set();
+      const lecIds = new Set();
+      let omitidasConPagoONota = 0;
+
+      for (const f of facRes.rows) {
+        const recChk = await client.query(
+          `SELECT 1 FROM recaudo_detalles rd INNER JOIN recaudos r ON r.id = rd.recaudo_id WHERE rd.factura_id = $1 AND r.estado = 'ACTIVO' LIMIT 1`,
+          [f.id]
+        );
+        const notaChk = await client.query(`SELECT 1 FROM notas WHERE factura_id = $1 LIMIT 1`, [f.id]);
+        if (Number(f.valor_pagado || 0) > 0 || recChk.rowCount > 0 || notaChk.rowCount > 0) {
+          omitidasConPagoONota++;
+          continue;
+        }
+        reversablesIds.push(f.id);
+        susIds.add(f.suscripcion_id);
+        if (f.lectura_id) lecIds.add(f.lectura_id);
+      }
+
+      if (reversablesIds.length === 0) {
+        throw new Error('Todas las facturas del período tienen pagos aplicados o notas contables; no se pueden reversar automáticamente.');
+      }
+
+      if (susIds.size > 0) {
+        await client.query(
+          `UPDATE suscripcion_cargos SET estado = 'PENDIENTE'
+           WHERE tenant_id = $1 AND estado = 'FACTURADO' AND suscripcion_id = ANY($2::int[])`,
+          [req.tenantId, Array.from(susIds)]
+        );
+      }
+
+      let lecturasLiberadas = 0;
+      if (lecIds.size > 0) {
+        const updL = await client.query(
+          `UPDATE lecturas
+           SET estado = 'ACTIVA',
+               realizada = CASE WHEN COALESCE(lectura_actual, 0) = 0 AND COALESCE(consumo, 0) = 0 THEN FALSE ELSE realizada END,
+               updated_at = NOW()
+           WHERE tenant_id = $1 AND id = ANY($2::int[]) AND estado <> 'CERRADA'`,
+          [req.tenantId, Array.from(lecIds)]
+        );
+        lecturasLiberadas = updL.rowCount || 0;
+      }
+
+      const delFac = await client.query(
+        `DELETE FROM facturas WHERE tenant_id = $1 AND id = ANY($2::int[])`,
+        [req.tenantId, reversablesIds]
+      );
+
+      const maxFacRes = await client.query(
+        `SELECT COALESCE(MAX(numero_factura), 1000)::int AS max_num FROM facturas WHERE tenant_id = $1`,
+        [req.tenantId]
+      );
+      await client.query(
+        `UPDATE tenants SET configuracion = COALESCE(configuracion, '{}'::jsonb) || jsonb_build_object('consecutivo_factura_actual', $2::int), updated_at = NOW() WHERE id = $1`,
+        [req.tenantId, maxFacRes.rows[0].max_num]
+      );
+
+      return {
+        periodo: targetPeriodo,
+        facturas_reversadas: delFac.rowCount || 0,
+        lecturas_liberadas: lecturasLiberadas,
+        omitidas_con_pago: omitidasConPagoONota,
+      };
+    });
+
+    await logAudit(req, {
+      accion: 'REVERSAR_FACTURACION_PERIODO',
+      entidad: 'facturas',
+      entidadId: result.periodo.id,
+      resumen: `Reversó ${result.facturas_reversadas} facturas del período "${result.periodo.nombre}" (liberadas ${result.lecturas_liberadas} lecturas; omitidas con pago=${result.omitidas_con_pago}). Motivo: ${motivo || 'Corrección / habilitación App Móvil'}`,
+      datosNuevos: result,
+    });
+
+    return res.json({ ok: true, ...result });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -381,6 +760,94 @@ router.post('/facturas/:id/anular-reliquidar', ADMIN_ONLY, async (req, res) => {
   }
 });
 
+// Quitar multas/sanciones de una factura sin pagos y reliquidarla (para que el cliente pague solo el servicio)
+router.post('/facturas/:id/quitar-multa-reliquidar', ADMIN_ONLY, async (req, res) => {
+  try {
+    const { motivo } = req.body;
+    const outcome = await withSuperAdmin(async (client) => {
+      const fRes = await client.query(`SELECT * FROM facturas WHERE id = $1 AND tenant_id = $2`, [req.params.id, req.tenantId]);
+      if (fRes.rows.length === 0) throw new Error('Factura no encontrada');
+      const fac = fRes.rows[0];
+      if (fac.estado === 'ANULADA') throw new Error('La factura ya está anulada');
+      if (Number(fac.valor_pagado) > 0) throw new Error('No se puede reliquidar una factura con pagos aplicados; anule primero el recaudo o aplique nota crédito');
+
+      // Exonerar multas aplicadas o cargos pendientes/facturados asociados a esta suscripción/factura
+      await client.query(
+        `UPDATE multas_aplicadas SET estado = 'EXONERADA', motivo_exoneracion = $1
+         WHERE tenant_id = $2 AND suscripcion_id = $3 AND estado IN ('ACTIVA', 'FACTURADA')`,
+        [motivo || 'Pago a tiempo no reportado', req.tenantId, fac.suscripcion_id]
+      );
+      await client.query(
+        `UPDATE suscripcion_cargos SET estado = 'EXONERADO'
+         WHERE tenant_id = $1 AND suscripcion_id = $2 AND tipo = 'MULTA' AND estado IN ('PENDIENTE', 'FACTURADO')`,
+        [req.tenantId, fac.suscripcion_id]
+      );
+
+      await client.query(`UPDATE facturas SET estado = 'ANULADA', saldo = 0, updated_at = NOW() WHERE id = $1`, [fac.id]);
+
+      const tRes = await client.query(`SELECT * FROM tenants WHERE id = $1`, [req.tenantId]);
+      const liq = await liquidarSuscripcion(client, {
+        tenant: tRes.rows[0],
+        suscripcionId: fac.suscripcion_id,
+        periodoId: fac.periodo_id,
+        usuarioId: req.user.id,
+        estadoInicial: 'EMITIDA',
+        origen: 'WEB',
+      });
+
+      return { facturaAnterior: fac, nuevaFactura: liq.factura };
+    });
+
+    await logAudit(req, {
+      accion: 'EXONERAR_MULTA_Y_RELIQUIDAR',
+      entidad: 'facturas',
+      entidadId: req.params.id,
+      resumen: `Eliminó multas de Factura #${outcome.facturaAnterior.numero_factura} (${outcome.facturaAnterior.valor_actual}) y generó Factura #${outcome.nuevaFactura.numero_factura} (${outcome.nuevaFactura.valor_actual}). Motivo: ${motivo || 'Pago oportuno'}`,
+      datosAnteriores: { numero: outcome.facturaAnterior.numero_factura, valor: outcome.facturaAnterior.valor_actual },
+      datosNuevos: { numero: outcome.nuevaFactura.numero_factura, valor: outcome.nuevaFactura.valor_actual, motivo },
+    });
+
+    return res.json({ ok: true, anulada_id: outcome.facturaAnterior.id, nueva_factura: outcome.nuevaFactura });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// Consultar desglose detallado de una factura
+router.get('/facturas/:id/detalle', async (req, res) => {
+  try {
+    const data = await withTenant(req.tenantId, async (client) => {
+      const fRes = await client.query(
+        `SELECT f.*, s.codigo_suscripcion,
+                TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento AS tercero_documento,
+                p.numero_medidor, p.direccion, p.estrato, b.nombre AS barrio_nombre,
+                per.nombre AS periodo_nombre, l.nombre AS liquidacion_nombre
+         FROM facturas f
+         INNER JOIN suscripciones s ON s.id = f.suscripcion_id
+         INNER JOIN terceros t ON t.id = f.tercero_id
+         INNER JOIN propiedades p ON p.id = s.propiedad_id
+         LEFT JOIN barrios b ON b.id = p.barrio_id
+         INNER JOIN periodos per ON per.id = f.periodo_id
+         LEFT JOIN liquidaciones l ON l.id = f.liquidacion_id
+         WHERE f.id = $1 AND f.tenant_id = $2`,
+        [req.params.id, req.tenantId]
+      );
+      if (fRes.rows.length === 0) throw new Error('Factura no encontrada');
+      const detRes = await client.query(
+        `SELECT id, concepto_id, descripcion, servicio, tipo, cantidad, valor_unitario, valor_inicial, valor_actual, valor_pagado, saldo
+         FROM factura_detalles
+         WHERE factura_id = $1 AND tenant_id = $2
+         ORDER BY id ASC`,
+        [req.params.id, req.tenantId]
+      );
+      return { factura: fRes.rows[0], detalles: detRes.rows };
+    });
+    return res.json(data);
+  } catch (err) {
+    return res.status(404).json({ error: err.message });
+  }
+});
+
 // Descargar PDF de factura (Carta, 80MM o 105MM)
 router.get('/facturas/:id/pdf', async (req, res) => {
   try {
@@ -434,10 +901,11 @@ router.get('/notificaciones-factura', async (req, res) => {
   try {
     const rows = await withTenant(req.tenantId, async (client) => {
       const r = await client.query(
-        `SELECT n.*, b.nombre AS barrio_nombre, s.codigo_suscripcion
+        `SELECT n.*, b.nombre AS barrio_nombre, s.codigo_suscripcion, c.nombre AS ciclo_nombre
          FROM factura_notificaciones n
          LEFT JOIN barrios b ON b.id = n.barrio_id
          LEFT JOIN suscripciones s ON s.id = n.suscripcion_id
+         LEFT JOIN ciclos c ON c.id = n.ciclo_id
          WHERE n.tenant_id = $1 ORDER BY n.id DESC`,
         [req.tenantId]
       );
@@ -451,12 +919,12 @@ router.get('/notificaciones-factura', async (req, res) => {
 
 router.post('/notificaciones-factura', async (req, res) => {
   try {
-    const { alcance, barrio_id, suscripcion_id, mensaje } = req.body;
+    const { alcance, barrio_id, suscripcion_id, ciclo_id, mensaje } = req.body;
     const created = await withTenant(req.tenantId, async (client) => {
       const r = await client.query(
-        `INSERT INTO factura_notificaciones (tenant_id, alcance, barrio_id, suscripcion_id, mensaje)
-         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-        [req.tenantId, alcance || 'TODOS', barrio_id || null, suscripcion_id || null, mensaje]
+        `INSERT INTO factura_notificaciones (tenant_id, alcance, barrio_id, suscripcion_id, ciclo_id, mensaje)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [req.tenantId, alcance || 'TODOS', barrio_id || null, suscripcion_id || null, ciclo_id || null, mensaje]
       );
       return r.rows[0];
     });
@@ -473,6 +941,47 @@ router.get('/recaudos/buscar-pendiente', async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
     const rows = await withTenant(req.tenantId, async (client) => {
+      const params = [req.tenantId];
+      const search = buildMultiTokenSearch(
+        [
+          'f.codigo_barras',
+          'CAST(f.numero_factura AS TEXT)',
+          'CAST(s.codigo_suscripcion AS TEXT)',
+          't.documento',
+          't.nombres',
+          't.apellidos',
+          't.telefono',
+          'p.numero_medidor',
+          'p.direccion',
+          'b.nombre',
+          'per.nombre',
+        ],
+        q,
+        params.length + 1
+      );
+      let searchClause = '';
+      let orderSql = 'f.fecha_vencimiento ASC, f.id ASC';
+      if (search.clause) {
+        params.push(...search.params);
+        searchClause = `AND ${search.clause}`;
+        params.push(search.folded);
+        const exactIdx = params.length;
+        orderSql = `CASE
+            WHEN ${sqlFold('f.codigo_barras')} = $${exactIdx}
+              OR CAST(f.numero_factura AS TEXT) = $${exactIdx}
+              OR CAST(s.codigo_suscripcion AS TEXT) = $${exactIdx} THEN 0
+            WHEN ${sqlFold('p.numero_medidor')} = $${exactIdx}
+              OR ${sqlFold('t.documento')} = $${exactIdx} THEN 1
+            WHEN CAST(s.codigo_suscripcion AS TEXT) LIKE $${exactIdx} || '%'
+              OR CAST(f.numero_factura AS TEXT) LIKE $${exactIdx} || '%'
+              OR ${sqlFold('p.numero_medidor')} LIKE $${exactIdx} || '%'
+              OR ${sqlFold('t.documento')} LIKE $${exactIdx} || '%' THEN 2
+            WHEN ${sqlFold('t.nombres')} LIKE $${exactIdx} || '%'
+              OR ${sqlFold('t.apellidos')} LIKE $${exactIdx} || '%' THEN 3
+            ELSE 4
+          END ASC, f.fecha_vencimiento ASC, f.id ASC`;
+      }
+
       const r = await client.query(
         `SELECT f.id, f.numero_factura, f.codigo_barras, f.saldo, f.valor_actual, f.fecha_vencimiento, f.estado,
                 s.id AS suscripcion_id, s.codigo_suscripcion,
@@ -485,13 +994,9 @@ router.get('/recaudos/buscar-pendiente', async (req, res) => {
          LEFT JOIN barrios b ON b.id = p.barrio_id
          INNER JOIN periodos per ON per.id = f.periodo_id
          WHERE f.tenant_id = $1 AND f.saldo > 0 AND f.estado IN ('EMITIDA','PARCIAL','VENCIDA')
-           AND ($2 = '' OR f.codigo_barras = $2 OR CAST(f.numero_factura AS TEXT) = $2
-                OR CAST(s.codigo_suscripcion AS TEXT) = $2 OR t.documento ILIKE '%' || $2 || '%'
-                OR t.nombres ILIKE '%' || $2 || '%' OR t.apellidos ILIKE '%' || $2 || '%'
-                OR (t.nombres || ' ' || t.apellidos) ILIKE '%' || $2 || '%'
-                OR p.numero_medidor ILIKE '%' || $2 || '%' OR p.direccion ILIKE '%' || $2 || '%')
-         ORDER BY f.fecha_vencimiento ASC, f.id ASC LIMIT 30`,
-        [req.tenantId, q]
+           ${searchClause}
+         ORDER BY ${orderSql} LIMIT 30`,
+        params
       );
       return r.rows;
     });
@@ -504,25 +1009,92 @@ router.get('/recaudos/buscar-pendiente', async (req, res) => {
 router.get('/recaudos', async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
-    const rows = await withTenant(req.tenantId, async (client) => {
+    const { paginated, page, limit, offset } = parsePagination(req.query, 50);
+    const data = await withTenant(req.tenantId, async (client) => {
+      const effLimit = paginated ? limit : (parseInt(req.query.limit, 10) || 200);
+      const effOffset = paginated ? offset : 0;
+      const { folded, tokens } = normalizeSearchQuery(q);
+
+      if (tokens.length === 0) {
+        let total = null;
+        if (paginated) {
+          const cntRes = await client.query(`SELECT COUNT(*)::int AS total FROM recaudos r WHERE r.tenant_id = $1`, [req.tenantId]);
+          total = cntRes.rows[0].total;
+        }
+        const r = await client.query(
+          `SELECT r.*, s.codigo_suscripcion, TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento,
+                  f.numero_factura, p.numero_medidor, p.direccion
+           FROM recaudos r
+           INNER JOIN suscripciones s ON s.id = r.suscripcion_id
+           INNER JOIN terceros t ON t.id = r.tercero_id
+           INNER JOIN propiedades p ON p.id = s.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           LEFT JOIN facturas f ON f.id = r.factura_id
+           WHERE r.tenant_id = $1
+           ORDER BY r.fecha_pago DESC, r.id DESC LIMIT $2 OFFSET $3`,
+          [req.tenantId, effLimit, effOffset]
+        );
+        if (!paginated) return r.rows;
+        return { items: r.rows, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
+      }
+
+      const params = [req.tenantId];
+      const clauses = ['r.tenant_id = $1'];
+      for (const tok of tokens) {
+        params.push(`%${tok}%`);
+        const ti = params.length;
+        clauses.push(`(sus.sus_txt LIKE $${ti} OR CAST(r.numero_recibo AS TEXT) LIKE $${ti} OR CAST(f.numero_factura AS TEXT) LIKE $${ti} OR lower(COALESCE(f.codigo_barras,'')) LIKE $${ti} OR ${sqlFold('r.referencia_pago')} LIKE $${ti} OR lower(COALESCE(r.medio_pago,'')) LIKE $${ti})`);
+      }
+      params.push(folded);
+      const exactIdx = params.length;
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
+
       const r = await client.query(
-        `SELECT r.*, s.codigo_suscripcion, TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento,
-                f.numero_factura
+        `WITH sus AS (
+           SELECT s.id, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, t.documento,
+                  p.numero_medidor, p.direccion,
+                  ${sqlFold('p.numero_medidor')} AS fold_med,
+                  ${sqlFold('t.documento')} AS fold_doc,
+                  ${sqlFold("concat_ws(' ', CAST(s.codigo_suscripcion AS TEXT), t.documento, t.nombres, t.apellidos, t.telefono, p.numero_medidor, p.direccion, b.nombre)")} AS sus_txt
+           FROM suscripciones s
+           INNER JOIN terceros t ON t.id = s.tercero_id
+           INNER JOIN propiedades p ON p.id = s.propiedad_id
+           LEFT JOIN barrios b ON b.id = p.barrio_id
+           WHERE s.tenant_id = $1
+           OFFSET 0
+         )
+         SELECT r.*, sus.codigo_suscripcion, sus.tercero_nombre, sus.documento,
+                f.numero_factura, sus.numero_medidor, sus.direccion
+                ${paginated ? ', COUNT(*) OVER()::int AS _total_count' : ''}
          FROM recaudos r
-         INNER JOIN suscripciones s ON s.id = r.suscripcion_id
-         INNER JOIN terceros t ON t.id = r.tercero_id
+         INNER JOIN sus ON sus.id = r.suscripcion_id
          LEFT JOIN facturas f ON f.id = r.factura_id
-         WHERE r.tenant_id = $1
-           AND ($2 = '' OR CAST(r.numero_recibo AS TEXT) = $2 OR CAST(s.codigo_suscripcion AS TEXT) = $2
-                OR CAST(f.numero_factura AS TEXT) = $2 OR t.documento ILIKE '%' || $2 || '%'
-                OR t.nombres ILIKE '%' || $2 || '%' OR t.apellidos ILIKE '%' || $2 || '%'
-                OR (t.nombres || ' ' || t.apellidos) ILIKE '%' || $2 || '%')
-         ORDER BY r.fecha_pago DESC, r.id DESC LIMIT 200`,
-        [req.tenantId, q]
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY CASE
+             WHEN CAST(r.numero_recibo AS TEXT) = $${exactIdx}
+               OR CAST(sus.codigo_suscripcion AS TEXT) = $${exactIdx}
+               OR CAST(f.numero_factura AS TEXT) = $${exactIdx} THEN 0
+             WHEN sus.fold_med = $${exactIdx}
+               OR sus.fold_doc = $${exactIdx}
+               OR ${sqlFold('r.referencia_pago')} = $${exactIdx} THEN 1
+             WHEN CAST(sus.codigo_suscripcion AS TEXT) LIKE $${exactIdx} || '%'
+               OR CAST(r.numero_recibo AS TEXT) LIKE $${exactIdx} || '%'
+               OR CAST(f.numero_factura AS TEXT) LIKE $${exactIdx} || '%'
+               OR sus.fold_med LIKE $${exactIdx} || '%'
+               OR sus.fold_doc LIKE $${exactIdx} || '%' THEN 2
+             ELSE 3
+           END ASC, r.fecha_pago DESC, r.id DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        [...params, effLimit, effOffset]
       );
-      return r.rows;
+      if (!paginated) return r.rows;
+      const total = r.rows[0]?._total_count || 0;
+      const items = r.rows.map(({ _total_count, ...row }) => row);
+      return { items, total, page, limit: effLimit, totalPages: Math.max(1, Math.ceil(total / effLimit)) };
     });
-    return res.json(rows);
+    return res.json(data);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -538,7 +1110,7 @@ router.post('/recaudos', async (req, res) => {
         const r = await client.query(`SELECT * FROM facturas WHERE id = $1 AND tenant_id = $2`, [factura_id, req.tenantId]);
         fac = r.rows[0];
       } else if (codigo_barras) {
-        const qStr = String(codigo_barras).trim();
+        const qStr = String(codigo_barras).trim().replace(/^#+/, '');
         const r = await client.query(
           `SELECT f.* FROM facturas f
            INNER JOIN suscripciones s ON s.id = f.suscripcion_id
@@ -558,6 +1130,20 @@ router.post('/recaudos', async (req, res) => {
 
       if (!fac) throw new Error('No se encontró factura pendiente para recaudar');
       if (Number(fac.saldo) <= 0) throw new Error(`La factura #${fac.numero_factura} ya está pagada`);
+
+      // Bloquear pagos sobre período cerrado si el ciclo ya cerró ese período
+      const perCheck = await client.query(`SELECT estado, nombre FROM periodos WHERE id = $1`, [fac.periodo_id]);
+      if (perCheck.rows[0]?.estado === 'CERRADO') {
+        const newerRes = await client.query(
+          `SELECT id, numero_factura FROM facturas
+           WHERE tenant_id = $1 AND suscripcion_id = $2 AND id > $3 AND estado <> 'ANULADA' LIMIT 1`,
+          [req.tenantId, fac.suscripcion_id, fac.id]
+        );
+        if (newerRes.rows.length > 0) {
+          throw new Error(`El período "${perCheck.rows[0].nombre}" está cerrado y el saldo ya fue trasladado a la factura #${newerRes.rows[0].numero_factura}. Aplique el pago sobre la factura vigente.`);
+        }
+        throw new Error(`El período "${perCheck.rows[0].nombre}" está cerrado; no se permiten más pagos sobre períodos cerrados.`);
+      }
 
       const montoAplicar = Math.min(Number(valor_pagado || fac.saldo), Number(fac.saldo));
       const recibido = Number(valor_recibido || montoAplicar);
@@ -623,43 +1209,235 @@ router.post('/recaudos/:id/anular', ADMIN_ONLY, async (req, res) => {
   }
 });
 
+function foldColKey(k) {
+  return String(k || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\s\-]+/g, '_');
+}
+
+function normalizeExcelRow(rawRow) {
+  const out = {};
+  for (const [k, v] of Object.entries(rawRow || {})) {
+    out[foldColKey(k)] = v;
+  }
+  return out;
+}
+
+function parseExcelValor(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  let s = String(raw).replace(/[$COP\s]/gi, '').trim();
+  if (!s) return null;
+  // Formato colombiano con puntos de miles (ej. 49.000 o 1.250.000,50)
+  if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(s)) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(s)) {
+    s = s.replace(/,/g, '');
+  } else {
+    s = s.replace(/,/g, '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function parseExcelFecha(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    return raw.toISOString();
+  }
+  if (typeof raw === 'number' && raw > 20000 && raw < 90000) {
+    const utcMs = Math.round((raw - 25569) * 86400 * 1000);
+    const dt = new Date(utcMs);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (iso) {
+    const dt = new Date(`${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}T12:00:00Z`);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmy) {
+    const dt = new Date(`${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}T12:00:00Z`);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  const dt = new Date(s);
+  return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+}
+
+// Descargar plantilla Excel para cargue masivo de pagos realizados por banco
+router.get('/recaudos/plantilla-excel', async (req, res) => {
+  try {
+    const conPendientes = req.query.con_pendientes === '1';
+    const wb = XLSX.utils.book_new();
+
+    if (conPendientes) {
+      const filasPend = await withTenant(req.tenantId, async (client) => {
+        const r = await client.query(
+          `SELECT f.numero_factura, s.codigo_suscripcion,
+                  TRIM(t.nombres || ' ' || t.apellidos) AS suscriptor,
+                  per.nombre AS periodo,
+                  f.saldo AS saldo_pendiente
+           FROM facturas f
+           INNER JOIN suscripciones s ON s.id = f.suscripcion_id
+           INNER JOIN terceros t ON t.id = f.tercero_id
+           INNER JOIN periodos per ON per.id = f.periodo_id
+           WHERE f.tenant_id = $1 AND f.saldo > 0 AND f.estado IN ('EMITIDA','PARCIAL','VENCIDA')
+           ORDER BY s.codigo_suscripcion ASC, f.id ASC`,
+          [req.tenantId]
+        );
+        return r.rows;
+      });
+
+      const dataRows = (filasPend.length > 0 ? filasPend : []).map((f) => ({
+        numero_factura: Number(f.numero_factura),
+        codigo_suscripcion: Number(f.codigo_suscripcion),
+        suscriptor: f.suscriptor,
+        periodo: f.periodo,
+        saldo_pendiente: Number(f.saldo_pendiente),
+        valor: '',
+        fecha_pago: '',
+        banco: '',
+        referencia: '',
+        observaciones: '',
+      }));
+
+      const ws1 = dataRows.length > 0
+        ? XLSX.utils.json_to_sheet(dataRows)
+        : XLSX.utils.aoa_to_sheet([
+            ['numero_factura', 'codigo_suscripcion', 'suscriptor', 'periodo', 'saldo_pendiente', 'valor', 'fecha_pago', 'banco', 'referencia', 'observaciones'],
+          ]);
+      ws1['!cols'] = [
+        { wch: 16 }, { wch: 18 }, { wch: 30 }, { wch: 22 }, { wch: 16 },
+        { wch: 15 }, { wch: 14 }, { wch: 18 }, { wch: 20 }, { wch: 28 },
+      ];
+      XLSX.utils.book_append_sheet(wb, ws1, 'Pagos_Banco');
+    } else {
+      const ws1 = XLSX.utils.aoa_to_sheet([
+        ['numero_factura', 'codigo_suscripcion', 'valor', 'fecha_pago', 'banco', 'referencia', 'observaciones'],
+      ]);
+      ws1['!cols'] = [
+        { wch: 18 }, { wch: 20 }, { wch: 16 }, { wch: 16 }, { wch: 20 }, { wch: 22 }, { wch: 30 },
+      ];
+      XLSX.utils.book_append_sheet(wb, ws1, 'Pagos_Banco');
+    }
+
+    const instrucciones = [
+      ['PLANTILLA DE CARGUE MASIVO DE PAGOS BANCARIOS — MISERVICIOSPÚBLICOS'],
+      [],
+      ['Columna', 'Obligatoria', 'Descripción y Formato', 'Ejemplo'],
+      ['numero_factura', 'Sí (o codigo_suscripcion)', 'Número exacto de la factura pendiente a pagar.', '40989'],
+      ['codigo_suscripcion', 'Opcional si envía factura', 'ID/Código de la suscripción. Si no indica numero_factura, aplica a su factura pendiente más antigua.', '1215'],
+      ['valor', 'Sí', 'Valor pagado por el usuario en el banco (solo número sin símbolos o pesos COP). Filas con valor vacío se omiten.', '49000'],
+      ['fecha_pago', 'Opcional', 'Fecha real de la consignación en formato YYYY-MM-DD o DD/MM/YYYY. Si se deja vacía toma la fecha de hoy.', '2026-08-10'],
+      ['banco', 'Opcional', 'Nombre del banco o entidad (Bancolombia, Banco Agrario, Davivienda, Nequi, Bold, etc.).', 'Bancolombia'],
+      ['referencia', 'Opcional', 'Número de comprobante, CUS o referencia bancaria de la consignación.', 'CONS-884512'],
+      ['observaciones', 'Opcional', 'Nota aclaratoria adicional para el recibo de caja.', 'Pago reportado extracto agosto'],
+      [],
+      ['EJEMPLOS DE DILIGENCIAMIENTO (NO MODIFIQUE LOS ENCABEZADOS DE LA HOJA "Pagos_Banco"):'],
+      ['Ejemplo 1 (Por # de Factura): numero_factura = 40989 | codigo_suscripcion = (vacío) | valor = 49000 | fecha_pago = 2026-08-10 | banco = Bancolombia | referencia = 0019283'],
+      ['Ejemplo 2 (Por # Suscripción): numero_factura = (vacío) | codigo_suscripcion = 1215 | valor = 16100 | fecha_pago = 10/08/2026 | banco = Davivienda | referencia = 77412'],
+      ['Ejemplo 3 (Plantilla con Cartera Pendiente): escriba el monto únicamente en la columna "valor" de los usuarios que pagaron y deje en blanco los demás.'],
+    ];
+    const ws2 = XLSX.utils.aoa_to_sheet(instrucciones);
+    ws2['!cols'] = [{ wch: 24 }, { wch: 24 }, { wch: 68 }, { wch: 26 }];
+    XLSX.utils.book_append_sheet(wb, ws2, 'Instrucciones');
+
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const filename = conPendientes ? 'plantilla_pagos_pendientes.xlsx' : 'plantilla_pagos_banco.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(buf);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // Carga masiva de pagos desde Excel o CSV (bancos no conectados)
 router.post('/recaudos/cargar-excel', uploadMem.single('archivo'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Debe adjuntar un archivo Excel o CSV' });
     const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const sheet = wb.Sheets[wb.SheetNames[0]];
-    const rows = XLSX.utils.sheet_to_json(sheet);
+    const sheetName = wb.SheetNames.find((n) => foldColKey(n) !== 'instrucciones') || wb.SheetNames[0];
+    const sheet = wb.Sheets[sheetName];
+    const rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
 
     const resumen = await withSuperAdmin(async (client) => {
       let aplicados = 0;
+      let omitidasSinValor = 0;
       const errores = [];
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        const numFac = row.numero_factura || row.FACTURA || row.factura;
-        const codSus = row.codigo_suscripcion || row.SUSCRIPCION || row.suscripcion;
-        const valor = Number(row.valor || row.VALOR || row.valor_pagado || 0);
-        const ref = String(row.referencia || row.REFERENCIA || `LOTE-${i + 1}`);
-        if (valor <= 0) {
-          errores.push({ fila: i + 2, error: 'Valor inválido' });
+      for (let i = 0; i < rawRows.length; i++) {
+        const row = normalizeExcelRow(rawRows[i]);
+        const filaNum = i + 2;
+        const numFacRaw = row.numero_factura ?? row.factura ?? row.nro_factura ?? '';
+        const codSusRaw = row.codigo_suscripcion ?? row.suscripcion ?? row.id_suscripcion ?? '';
+        const valorRaw = row.valor ?? row.valor_pagado ?? row.monto ?? '';
+
+        const hasIdent = String(numFacRaw).trim() !== '' || String(codSusRaw).trim() !== '';
+        const valor = parseExcelValor(valorRaw);
+
+        // Si la fila está vacía o proviene de la plantilla con pendientes y no se digitó valor, omitir sin error
+        if (!hasIdent && valor === null) {
+          omitidasSinValor++;
           continue;
         }
+        if (hasIdent && valor === null) {
+          omitidasSinValor++;
+          continue;
+        }
+        if (valor === null || Number.isNaN(valor) || valor <= 0) {
+          errores.push({ fila: filaNum, error: `Valor inválido ("${valorRaw}")` });
+          continue;
+        }
+
+        const numFac = Number(String(numFacRaw).replace(/[^\d]/g, '')) || 0;
+        const codSus = Number(String(codSusRaw).replace(/[^\d]/g, '')) || 0;
+        if (!numFac && !codSus) {
+          errores.push({ fila: filaNum, error: 'Debe indicar numero_factura o codigo_suscripcion válido' });
+          continue;
+        }
+
         let fac = null;
+        let facSinSaldo = false;
         if (numFac) {
-          const r = await client.query(`SELECT * FROM facturas WHERE tenant_id = $1 AND numero_factura = $2 AND saldo > 0`, [req.tenantId, Number(numFac)]);
-          fac = r.rows[0];
-        } else if (codSus) {
+          const r = await client.query(
+            `SELECT * FROM facturas WHERE tenant_id = $1 AND numero_factura = $2 AND estado <> 'ANULADA' LIMIT 1`,
+            [req.tenantId, numFac]
+          );
+          if (r.rows[0]) {
+            if (Number(r.rows[0].saldo) > 0) fac = r.rows[0];
+            else facSinSaldo = true;
+          }
+        }
+        if (!fac && !facSinSaldo && codSus) {
           const r = await client.query(
             `SELECT f.* FROM facturas f INNER JOIN suscripciones s ON s.id = f.suscripcion_id
-             WHERE f.tenant_id = $1 AND s.codigo_suscripcion = $2 AND f.saldo > 0 ORDER BY f.id ASC LIMIT 1`,
-            [req.tenantId, Number(codSus)]
+             WHERE f.tenant_id = $1 AND s.codigo_suscripcion = $2 AND f.estado <> 'ANULADA' AND f.saldo > 0
+             ORDER BY f.id ASC LIMIT 1`,
+            [req.tenantId, codSus]
           );
-          fac = r.rows[0];
+          fac = r.rows[0] || null;
         }
         if (!fac) {
-          errores.push({ fila: i + 2, error: `Factura/Suscripción no encontrada o sin saldo (${numFac || codSus})` });
+          errores.push({
+            fila: filaNum,
+            error: facSinSaldo
+              ? `Factura #${numFac} ya se encuentra pagada (saldo $0)`
+              : `Factura/Suscripción no encontrada o sin saldo pendiente (${numFac || codSus})`,
+          });
           continue;
         }
+
+        const banco = String(row.banco || row.entidad || '').trim();
+        const refRaw = String(row.referencia || row.comprobante || `LOTE-${i + 1}`).trim();
+        const refFinal = banco ? `${banco} - ${refRaw}` : refRaw;
+        const obsFinal = String(row.observaciones || row.observacion || '').trim() || null;
+        const fechaPagoIso = parseExcelFecha(row.fecha_pago ?? row.fecha);
+
         const monto = Math.min(valor, Number(fac.saldo));
         const consRes = await client.query(
           `UPDATE tenants SET configuracion = jsonb_set(configuracion, '{consecutivo_recaudo_actual}',
@@ -668,9 +1446,9 @@ router.post('/recaudos/cargar-excel', uploadMem.single('archivo'), async (req, r
           [req.tenantId]
         );
         const recRes = await client.query(
-          `INSERT INTO recaudos (tenant_id, numero_recibo, suscripcion_id, factura_id, tercero_id, valor_pagado, valor_recibido, medio_pago, referencia_pago, usuario_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$6,'ARCHIVO_PLANO',$7,$8) RETURNING id`,
-          [req.tenantId, Number(consRes.rows[0].num), fac.suscripcion_id, fac.id, fac.tercero_id, monto, ref, req.user.id]
+          `INSERT INTO recaudos (tenant_id, numero_recibo, suscripcion_id, factura_id, tercero_id, fecha_pago, valor_pagado, valor_recibido, medio_pago, referencia_pago, observaciones, usuario_id)
+           VALUES ($1,$2,$3,$4,$5,COALESCE($6::timestamptz, NOW()),$7,$7,'CONSIGNACION_BANCO',$8,$9,$10) RETURNING id`,
+          [req.tenantId, Number(consRes.rows[0].num), fac.suscripcion_id, fac.id, fac.tercero_id, fechaPagoIso, monto, refFinal.slice(0, 120), obsFinal, req.user.id]
         );
         await client.query(
           `INSERT INTO recaudo_detalles (tenant_id, recaudo_id, factura_id, valor_aplicado) VALUES ($1,$2,$3,$4)`,
@@ -679,8 +1457,18 @@ router.post('/recaudos/cargar-excel', uploadMem.single('archivo'), async (req, r
         await client.query(`SELECT actualizar_saldos_factura($1)`, [fac.id]);
         aplicados++;
       }
-      return { total_filas: rows.length, aplicados, errores };
+      return { total_filas: rawRows.length, aplicados, omitidas_sin_valor: omitidasSinValor, errores };
     });
+
+    if (resumen.aplicados > 0) {
+      await logAudit(req, {
+        accion: 'CARGAR_RECAUDOS_EXCEL',
+        entidad: 'recaudos',
+        resumen: `Cargó archivo bancario Excel (${req.file.originalname}): ${resumen.aplicados} pagos aplicados de ${resumen.total_filas} filas`,
+        datosNuevos: { archivo: req.file.originalname, aplicados: resumen.aplicados, errores: resumen.errores.length },
+      });
+    }
+
     return res.json(resumen);
   } catch (err) {
     return res.status(400).json({ error: err.message });
@@ -940,7 +1728,11 @@ router.post('/notas', ADMIN_ONLY, async (req, res) => {
 router.get('/multas', async (req, res) => {
   try {
     const data = await withTenant(req.tenantId, async (client) => {
-      const reglas = await client.query(`SELECT * FROM reglas_multas WHERE tenant_id = $1 ORDER BY dias_despues_vencimiento ASC`, [req.tenantId]);
+      await ensureMultasSchema(client);
+      const reglas = await client.query(
+        `SELECT * FROM reglas_multas WHERE tenant_id = $1 ORDER BY activa DESC, dias_despues_vencimiento ASC, id ASC`,
+        [req.tenantId]
+      );
       const aplicadas = await client.query(`
         SELECT m.*, s.codigo_suscripcion, TRIM(t.nombres || ' ' || t.apellidos) AS tercero_nombre, f.numero_factura
         FROM multas_aplicadas m
@@ -957,18 +1749,127 @@ router.get('/multas', async (req, res) => {
   }
 });
 
-router.post('/multas/reglas', async (req, res) => {
+router.post('/multas/reglas', ADMIN_OR_GESTOR, async (req, res) => {
   try {
-    const { nombre, dias_despues_vencimiento, valor_multa, porcentaje_multa, reemplaza_regla_id, ejecucion_automatica } = req.body;
+    const {
+      nombre, dias_despues_vencimiento, valor_multa, porcentaje_multa,
+      reemplaza_regla_id, ejecucion_automatica, activa, fecha_inicio, fecha_fin,
+    } = req.body;
+    if (!String(nombre || '').trim()) {
+      return res.status(400).json({ error: 'El nombre de la regla es obligatorio' });
+    }
     const created = await withTenant(req.tenantId, async (client) => {
+      await ensureMultasSchema(client);
       const r = await client.query(
-        `INSERT INTO reglas_multas (tenant_id, nombre, dias_despues_vencimiento, valor_multa, porcentaje_multa, reemplaza_regla_id, ejecucion_automatica)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [req.tenantId, nombre, Number(dias_despues_vencimiento), Number(valor_multa || 0), Number(porcentaje_multa || 0), reemplaza_regla_id || null, ejecucion_automatica !== false]
+        `INSERT INTO reglas_multas (
+           tenant_id, nombre, dias_despues_vencimiento, valor_multa, porcentaje_multa,
+           reemplaza_regla_id, ejecucion_automatica, activa, fecha_inicio, fecha_fin
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+        [
+          req.tenantId,
+          nombre.trim(),
+          Number(dias_despues_vencimiento ?? 1),
+          Number(valor_multa || 0),
+          Number(porcentaje_multa || 0),
+          reemplaza_regla_id ? Number(reemplaza_regla_id) : null,
+          ejecucion_automatica !== false,
+          activa !== false,
+          fecha_inicio || null,
+          fecha_fin || null,
+        ]
       );
       return r.rows[0];
     });
+    await logAudit(req, {
+      accion: 'CREAR_REGLA_MULTA',
+      entidad: 'reglas_multas',
+      entidadId: created.id,
+      resumen: `Creó regla de multa "${created.nombre}" (${created.dias_despues_vencimiento} días, ${Number(created.valor_multa) > 0 ? `$${created.valor_multa}` : `${created.porcentaje_multa}%`})`,
+      datosNuevos: created,
+    });
     return res.status(201).json(created);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.put('/multas/reglas/:id', ADMIN_OR_GESTOR, async (req, res) => {
+  try {
+    const reglaId = Number(req.params.id);
+    const {
+      nombre, dias_despues_vencimiento, valor_multa, porcentaje_multa,
+      reemplaza_regla_id, ejecucion_automatica, activa, fecha_inicio, fecha_fin,
+    } = req.body;
+    const nextReemplaza = reemplaza_regla_id ? Number(reemplaza_regla_id) : null;
+    if (nextReemplaza && nextReemplaza === reglaId) {
+      return res.status(400).json({ error: 'Una regla no puede reemplazarse a sí misma' });
+    }
+    const { before, after } = await withTenant(req.tenantId, async (client) => {
+      await ensureMultasSchema(client);
+      const cur = await client.query(`SELECT * FROM reglas_multas WHERE id = $1 AND tenant_id = $2`, [reglaId, req.tenantId]);
+      if (cur.rows.length === 0) throw new Error('Regla de multa no encontrada');
+      const prev = cur.rows[0];
+      const r = await client.query(
+        `UPDATE reglas_multas SET
+           nombre = COALESCE($1, nombre),
+           dias_despues_vencimiento = COALESCE($2, dias_despues_vencimiento),
+           valor_multa = COALESCE($3, valor_multa),
+           porcentaje_multa = COALESCE($4, porcentaje_multa),
+           reemplaza_regla_id = $5,
+           ejecucion_automatica = COALESCE($6, ejecucion_automatica),
+           activa = COALESCE($7, activa),
+           fecha_inicio = $8,
+           fecha_fin = $9
+         WHERE id = $10 AND tenant_id = $11 RETURNING *`,
+        [
+          nombre !== undefined ? String(nombre).trim() : null,
+          dias_despues_vencimiento !== undefined && dias_despues_vencimiento !== '' ? Number(dias_despues_vencimiento) : null,
+          valor_multa !== undefined && valor_multa !== '' ? Number(valor_multa) : null,
+          porcentaje_multa !== undefined && porcentaje_multa !== '' ? Number(porcentaje_multa) : null,
+          reemplaza_regla_id !== undefined ? nextReemplaza : prev.reemplaza_regla_id,
+          ejecucion_automatica !== undefined ? Boolean(ejecucion_automatica) : null,
+          activa !== undefined ? Boolean(activa) : null,
+          fecha_inicio !== undefined ? (fecha_inicio || null) : prev.fecha_inicio,
+          fecha_fin !== undefined ? (fecha_fin || null) : prev.fecha_fin,
+          reglaId,
+          req.tenantId,
+        ]
+      );
+      return { before: prev, after: r.rows[0] };
+    });
+    await logAudit(req, {
+      accion: 'EDITAR_REGLA_MULTA',
+      entidad: 'reglas_multas',
+      entidadId: reglaId,
+      resumen: `Editó regla de multa "${after.nombre}" (${after.dias_despues_vencimiento} días, valor $${after.valor_multa}, ${after.porcentaje_multa}%, activa=${after.activa})`,
+      datosAnteriores: before,
+      datosNuevos: after,
+    });
+    return res.json(after);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete('/multas/reglas/:id', ADMIN_ONLY, async (req, res) => {
+  try {
+    const reglaId = Number(req.params.id);
+    const deleted = await withTenant(req.tenantId, async (client) => {
+      const r = await client.query(
+        `DELETE FROM reglas_multas WHERE id = $1 AND tenant_id = $2 RETURNING *`,
+        [reglaId, req.tenantId]
+      );
+      if (r.rows.length === 0) throw new Error('Regla de multa no encontrada');
+      return r.rows[0];
+    });
+    await logAudit(req, {
+      accion: 'ELIMINAR_REGLA_MULTA',
+      entidad: 'reglas_multas',
+      entidadId: reglaId,
+      resumen: `Eliminó regla de multa "${deleted.nombre}"`,
+      datosAnteriores: deleted,
+    });
+    return res.json({ ok: true, id: reglaId });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -1005,6 +1906,70 @@ router.post('/multas/:id/exonerar', ADMIN_ONLY, async (req, res) => {
       datosNuevos: { estado: 'EXONERADA', motivo_exoneracion },
     });
     return res.json({ ok: true });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// Exonerar multa y reliquidar automáticamente factura emitida sin pagos que contenga la multa
+router.post('/multas/:id/exonerar-reliquidar', ADMIN_ONLY, async (req, res) => {
+  try {
+    const { motivo_exoneracion } = req.body;
+    const outcome = await withSuperAdmin(async (client) => {
+      const mRes = await client.query(
+        `UPDATE multas_aplicadas SET estado = 'EXONERADA', motivo_exoneracion = $1
+         WHERE id = $2 AND tenant_id = $3 RETURNING *`,
+        [motivo_exoneracion || 'Pago oportuno no reportado a tiempo', req.params.id, req.tenantId]
+      );
+      if (mRes.rows.length === 0) throw new Error('Multa no encontrada');
+      const multa = mRes.rows[0];
+
+      if (multa.cargo_id) {
+        await client.query(`UPDATE suscripcion_cargos SET estado = 'EXONERADO' WHERE id = $1`, [multa.cargo_id]);
+      }
+
+      // Buscar la factura más reciente emitida/vencida sin pagos de esa suscripción para reliquidar sin la multa
+      let nuevaFactura = null;
+      let facturaAnulada = null;
+      const facRes = await client.query(
+        `SELECT f.* FROM facturas f
+         INNER JOIN periodos per ON per.id = f.periodo_id
+         WHERE f.tenant_id = $1 AND f.suscripcion_id = $2
+           AND f.estado IN ('EMITIDA', 'VENCIDA') AND f.valor_pagado = 0
+           AND per.estado <> 'CERRADO'
+         ORDER BY f.id DESC LIMIT 1`,
+        [req.tenantId, multa.suscripcion_id]
+      );
+
+      if (facRes.rows.length > 0) {
+        const oldFac = facRes.rows[0];
+        await client.query(`UPDATE facturas SET estado = 'ANULADA', saldo = 0, updated_at = NOW() WHERE id = $1`, [oldFac.id]);
+        facturaAnulada = oldFac.numero_factura;
+        const tRes = await client.query(`SELECT * FROM tenants WHERE id = $1`, [req.tenantId]);
+        const liq = await liquidarSuscripcion(client, {
+          tenant: tRes.rows[0],
+          suscripcionId: multa.suscripcion_id,
+          periodoId: oldFac.periodo_id,
+          usuarioId: req.user.id,
+          estadoInicial: 'EMITIDA',
+          origen: 'WEB',
+        });
+        nuevaFactura = liq.factura;
+      }
+
+      return { multa, facturaAnulada, nuevaFactura };
+    });
+
+    await logAudit(req, {
+      accion: 'EXONERAR_MULTA_Y_RELIQUIDAR',
+      entidad: 'multas_aplicadas',
+      entidadId: req.params.id,
+      resumen: `Exoneró multa "${outcome.multa.descripcion}" (${outcome.multa.valor})${outcome.nuevaFactura ? ` y reliquidó Fac #${outcome.facturaAnulada} -> #${outcome.nuevaFactura.numero_factura}` : ''}. Motivo: ${motivo_exoneracion || 'Pago oportuno'}`,
+      datosAnteriores: { multa_id: outcome.multa.id, valor: outcome.multa.valor, factura_anulada: outcome.facturaAnulada },
+      datosNuevos: { estado: 'EXONERADA', motivo_exoneracion, nueva_factura: outcome.nuevaFactura?.numero_factura || null },
+    });
+
+    return res.json({ ok: true, factura_anulada: outcome.facturaAnulada, nueva_factura: outcome.nuevaFactura });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }

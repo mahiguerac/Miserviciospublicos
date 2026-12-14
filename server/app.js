@@ -13,6 +13,7 @@ import operacionRoutes from './routes/operacion.routes.js';
 import portalRoutes from './routes/portal.routes.js';
 import mobileRoutes from './routes/mobile.routes.js';
 import solicitudesRoutes from './routes/solicitudes.routes.js';
+import publicRoutes from './routes/public.routes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -20,7 +21,13 @@ const app = express();
 // Necesario detrás de Apache/Nginx/LiteSpeed en cPanel
 app.set('trust proxy', 1);
 
-app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: false }));
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  })
+);
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
@@ -44,6 +51,7 @@ app.use('/api/op', operacionRoutes);
 app.use('/api/portal', portalRoutes);
 app.use('/api/mobile', mobileRoutes);
 app.use('/api/solicitudes', solicitudesRoutes);
+app.use('/api/public', publicRoutes);
 
 // Servir frontend compilado en producción (ideal para cPanel Node.js App)
 const clientDist = path.resolve(__dirname, '..', 'client', 'dist');
